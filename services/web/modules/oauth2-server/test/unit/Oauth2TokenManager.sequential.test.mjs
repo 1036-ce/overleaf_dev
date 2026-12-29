@@ -281,7 +281,7 @@ describe('Oauth2TokenManager', () => {
     )
   })
 
-  it('rejects valid tokens belonging to a suspended user', async () => {
+  it('rejects valid and expired tokens belonging to a suspended user', async () => {
     const created = await Oauth2TokenManager.createPersonalToken(userId)
     User.findById.restore()
     sinon.stub(User, 'findById').returns({
@@ -296,9 +296,16 @@ describe('Oauth2TokenManager', () => {
       created.accessToken
     )
     assert.equal(verified, null)
+
+    // Even if the token is expired, suspended user returns null (not expired=true)
+    tokenStore[0].accessTokenExpiresAt = new Date(Date.now() - 10_000)
+    assert.equal(
+      await Oauth2TokenManager.verifyAccessToken(created.accessToken),
+      null
+    )
   })
 
-  it('throttles lastUsedAt writes within 60s and creates user_id compound index', async () => {
+  it('throttles lastUsedAt writes within 60s and creates user_id and 30d TTL indexes', async () => {
     const created = await Oauth2TokenManager.createPersonalToken(userId)
     if (OauthAccessToken.collection?.createIndex) {
       assert.equal(
@@ -308,6 +315,13 @@ describe('Oauth2TokenManager', () => {
           type: 1,
           createdAt: -1,
         }),
+        true
+      )
+      assert.equal(
+        OauthAccessToken.collection.createIndex.calledWithMatch(
+          { accessTokenExpiresAt: 1 },
+          { expireAfterSeconds: 30 * 24 * 60 * 60 }
+        ),
         true
       )
     }

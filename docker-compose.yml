@@ -161,6 +161,9 @@ services:
       GIT_BRIDGE_API_BASE_URL: http://sharelatex/api/v0
       GIT_BRIDGE_OAUTH2_SERVER: http://sharelatex
       GIT_BRIDGE_POSTBACK_BASE_URL: http://git-bridge:8000
+      # Note: swapStore=noop keeps cached repos on ~/git_bridge_data without
+      # automatic SwapJob eviction; configure S3 swapStore or disk monitoring
+      # (and container memory limits) for large production instances.
       GIT_BRIDGE_SWAPSTORE_TYPE: noop
       GIT_BRIDGE_SERVICE_NAME: Overleaf
 

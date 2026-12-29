@@ -194,6 +194,10 @@ describe('Oauth2ServerModel & AuthenticationController.requireOauth integration'
     })
 
     assert.equal(res.statusCode, 500, JSON.stringify(res.jsonBody))
+    assert.equal(
+      res.jsonBody.error_description,
+      'Internal OAuth2 verification error'
+    )
   })
 
   it('exposes server, Request, and Response on Oauth2Server default export', () => {

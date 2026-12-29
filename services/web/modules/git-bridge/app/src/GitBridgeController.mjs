@@ -14,24 +14,143 @@ import GitBridgePushHandler from './GitBridgePushHandler.mjs'
 
 const projectIdSchema = z.string().regex(/^[0-9a-f]{24}$/i, 'Invalid projectId')
 const MAX_CONCURRENT_SNAPSHOTS = 8
+const MAX_QUEUED_SNAPSHOTS = 256
+const MAX_PUSH_SCHEMA_FILES = 10_000
+const HISTORY_ID_CACHE_TTL_MS = 60_000
+const MAX_HISTORY_ID_CACHE_ENTRIES = 2000
 
 let activeSnapshotCount = 0
 const snapshotWaiters = []
+const historyIdCache = new Map()
 
-async function runWithSnapshotLimit(fn) {
-  if (activeSnapshotCount >= MAX_CONCURRENT_SNAPSHOTS) {
-    await new Promise(resolve => snapshotWaiters.push(resolve))
+function isTestEnv() {
+  return process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
+}
+
+class SnapshotQueueFullError extends Error {
+  constructor() {
+    super('Too many concurrent snapshot requests')
+    this.name = 'SnapshotQueueFullError'
   }
-  activeSnapshotCount++
-  try {
-    return await fn()
-  } finally {
-    activeSnapshotCount--
-    const next = snapshotWaiters.shift()
-    if (next) {
-      next()
+}
+
+class ClientDisconnectedError extends Error {
+  constructor() {
+    super('Client disconnected before snapshot started')
+    this.name = 'ClientDisconnectedError'
+  }
+}
+
+function releaseSnapshotSlot() {
+  while (snapshotWaiters.length > 0) {
+    const waiter = snapshotWaiters.shift()
+    if (!waiter.cancelled) {
+      // Hand slot directly to next live waiter without decrementing activeSnapshotCount
+      waiter.resolve()
+      return
     }
   }
+  activeSnapshotCount--
+}
+
+async function runWithSnapshotLimit(res, fn) {
+  if (res?.destroyed || (res?.closed && !res?.writableEnded)) {
+    throw new ClientDisconnectedError()
+  }
+
+  const abortController = new AbortController()
+  let waiterEntry = null
+  const onClose = () => {
+    if (!res?.writableEnded) {
+      abortController.abort()
+      if (waiterEntry && !waiterEntry.started) {
+        waiterEntry.cancelled = true
+        const idx = snapshotWaiters.indexOf(waiterEntry)
+        if (idx !== -1) {
+          snapshotWaiters.splice(idx, 1)
+        }
+        waiterEntry.reject(new ClientDisconnectedError())
+      }
+    }
+  }
+
+  if (typeof res?.once === 'function') {
+    res.once('close', onClose)
+  }
+
+  let acquired = false
+  try {
+    if (activeSnapshotCount < MAX_CONCURRENT_SNAPSHOTS) {
+      activeSnapshotCount++
+      acquired = true
+    } else {
+      if (snapshotWaiters.length >= MAX_QUEUED_SNAPSHOTS) {
+        throw new SnapshotQueueFullError()
+      }
+      await new Promise((resolve, reject) => {
+        waiterEntry = {
+          resolve: () => {
+            waiterEntry.started = true
+            resolve()
+          },
+          reject,
+          cancelled: false,
+          started: false,
+        }
+        snapshotWaiters.push(waiterEntry)
+      })
+      acquired = true
+    }
+
+    if (abortController.signal.aborted) {
+      throw new ClientDisconnectedError()
+    }
+
+    try {
+      return await fn(abortController.signal)
+    } catch (err) {
+      if (abortController.signal.aborted && err?.name === 'AbortError') {
+        throw new ClientDisconnectedError()
+      }
+      throw err
+    }
+  } finally {
+    if (typeof res?.off === 'function') {
+      res.off('close', onClose)
+    } else if (typeof res?.removeListener === 'function') {
+      res.removeListener('close', onClose)
+    }
+    if (acquired) {
+      releaseSnapshotSlot()
+    }
+  }
+}
+
+async function resolveProjectHistoryId(projectId) {
+  const key = String(projectId)
+  const useCache = !isTestEnv()
+  const now = Date.now()
+  if (useCache) {
+    const cached = historyIdCache.get(key)
+    if (cached && cached.expiresAt > now) {
+      return cached.historyId
+    }
+  }
+  const project = await ProjectGetter.promises.getProjectWithoutLock(
+    projectId,
+    { 'overleaf.history.id': 1 }
+  )
+  const historyId = project?.overleaf?.history?.id ?? null
+  if (useCache && historyId != null) {
+    if (historyIdCache.size >= MAX_HISTORY_ID_CACHE_ENTRIES) {
+      historyIdCache.clear()
+    }
+    historyIdCache.set(key, {
+      historyId,
+      expiresAt: now + HISTORY_ID_CACHE_TTL_MS,
+    })
+  }
+  return historyId
 }
 
 const docParamsSchema = z.object({
@@ -63,19 +182,21 @@ const pushSnapshotSchema = z.object({
   }),
   body: z.object({
     latestVerId: z.number().int().min(0),
-    files: z.array(
-      z.object({
-        name: z.string(),
-        url: z
-          .string()
-          .url()
-          .refine(
-            val => val.startsWith('http://') || val.startsWith('https://'),
-            'Only http/https file URLs are allowed'
-          )
-          .optional(),
-      })
-    ),
+    files: z
+      .array(
+        z.object({
+          name: z.string(),
+          url: z
+            .string()
+            .url()
+            .refine(
+              val => val.startsWith('http://') || val.startsWith('https://'),
+              'Only http/https file URLs are allowed'
+            )
+            .optional(),
+        })
+      )
+      .max(MAX_PUSH_SCHEMA_FILES),
     postbackUrl: z
       .string()
       .url()
@@ -112,12 +233,12 @@ async function authorizeReadAccess(
   req,
   res,
   projectId,
-  { includeRootFolder = false } = {}
+  { checkDotGit = false } = {}
 ) {
   const userId = req.oauth_user?._id
-  const { exists, project, privilegeLevel } =
+  const { exists, hasDotGit, privilegeLevel } =
     await GitBridgeAuthorization.resolveProjectAccess(userId, projectId, {
-      includeRootFolder,
+      checkDotGit,
     })
 
   if (!exists) {
@@ -128,7 +249,14 @@ async function authorizeReadAccess(
     res.status(403).json({ status: 403, message: 'Forbidden' })
     return null
   }
-  return { project, privilegeLevel }
+  if (checkDotGit && hasDotGit) {
+    res.status(409).json({
+      code: 'projectHasDotGit',
+      message: 'Project contains a .git folder',
+    })
+    return null
+  }
+  return { privilegeLevel }
 }
 
 async function getDoc(req, res) {
@@ -136,17 +264,10 @@ async function getDoc(req, res) {
   const { projectId } = params
 
   const access = await authorizeReadAccess(req, res, projectId, {
-    includeRootFolder: true,
+    checkDotGit: true,
   })
   if (!access) {
     return
-  }
-
-  if (GitBridgeAuthorization.projectHasDotGit(access.project)) {
-    return res.status(409).json({
-      code: 'projectHasDotGit',
-      message: 'Project contains a .git folder',
-    })
   }
 
   try {
@@ -165,17 +286,10 @@ async function getSavedVers(req, res) {
   const { projectId } = params
 
   const access = await authorizeReadAccess(req, res, projectId, {
-    includeRootFolder: true,
+    checkDotGit: true,
   })
   if (!access) {
     return
-  }
-
-  if (GitBridgeAuthorization.projectHasDotGit(access.project)) {
-    return res.status(409).json({
-      code: 'projectHasDotGit',
-      message: 'Project contains a .git folder',
-    })
   }
 
   const savedVers = await GitBridgeHistoryClient.getSavedVersions(projectId)
@@ -187,30 +301,40 @@ async function getSnapshotForVersion(req, res) {
   const { projectId, version } = params
 
   const access = await authorizeReadAccess(req, res, projectId, {
-    includeRootFolder: true,
+    checkDotGit: true,
   })
   if (!access) {
     return
   }
 
-  if (GitBridgeAuthorization.projectHasDotGit(access.project)) {
-    return res.status(409).json({
-      code: 'projectHasDotGit',
-      message: 'Project contains a .git folder',
-    })
-  }
-
   const blobBaseUrl = resolveBlobBaseUrl(req)
   try {
-    const snapshot = await runWithSnapshotLimit(() =>
+    const snapshot = await runWithSnapshotLimit(res, signal =>
       GitBridgeHistoryClient.getSnapshotForVersion(
         projectId,
         version,
-        blobBaseUrl
+        blobBaseUrl,
+        { signal }
       )
     )
+    if (res.writableEnded) {
+      return
+    }
     return res.status(200).json(snapshot)
   } catch (err) {
+    if (err instanceof SnapshotQueueFullError) {
+      res.setHeader('Retry-After', '5')
+      return res.status(503).json({
+        error: 'service_busy',
+        message: 'Too many concurrent snapshot requests, please retry',
+      })
+    }
+    if (err instanceof ClientDisconnectedError) {
+      if (!res.headersSent && !res.writableEnded) {
+        return res.status(499).end?.()
+      }
+      return
+    }
     if (err instanceof RequestFailedError && err.response?.status === 404) {
       return res.status(404).json({ status: 404, message: 'Not Found' })
     }
@@ -230,11 +354,7 @@ async function getBlob(req, res) {
   }
 
   try {
-    const project = await ProjectGetter.promises.getProjectWithoutLock(
-      projectId,
-      { 'overleaf.history.id': 1 }
-    )
-    const historyId = project?.overleaf?.history?.id
+    const historyId = await resolveProjectHistoryId(projectId)
     if (historyId == null) {
       return res.status(404).json({ status: 404, message: 'Not Found' })
     }
@@ -266,12 +386,12 @@ async function authorizeWriteAccess(
   req,
   res,
   projectId,
-  { includeRootFolder = false } = {}
+  { checkDotGit = false } = {}
 ) {
   const userId = req.oauth_user?._id
-  const { exists, project, privilegeLevel } =
+  const { exists, hasDotGit, privilegeLevel } =
     await GitBridgeAuthorization.resolveProjectAccess(userId, projectId, {
-      includeRootFolder,
+      checkDotGit,
     })
 
   if (!exists) {
@@ -282,7 +402,14 @@ async function authorizeWriteAccess(
     res.status(403).json({ status: 403, message: 'Forbidden' })
     return null
   }
-  return { project, privilegeLevel }
+  if (checkDotGit && hasDotGit) {
+    res.status(409).json({
+      code: 'projectHasDotGit',
+      message: 'Project contains a .git folder',
+    })
+    return null
+  }
+  return { privilegeLevel }
 }
 
 async function pushSnapshot(req, res) {
@@ -290,18 +417,19 @@ async function pushSnapshot(req, res) {
   const { projectId } = params
   const { latestVerId, files, postbackUrl } = body
 
+  if (Settings.shuttingDown || !GitBridgePushHandler.canAcceptPush()) {
+    res.setHeader('Retry-After', '5')
+    return res.status(503).json({
+      error: 'service_busy',
+      message: 'Git Bridge push queue is busy or shutting down, please retry',
+    })
+  }
+
   const access = await authorizeWriteAccess(req, res, projectId, {
-    includeRootFolder: true,
+    checkDotGit: true,
   })
   if (!access) {
     return
-  }
-
-  if (GitBridgeAuthorization.projectHasDotGit(access.project)) {
-    return res.status(409).json({
-      code: 'projectHasDotGit',
-      message: 'Project contains a .git folder',
-    })
   }
 
   const postbackCheck = GitBridgePushHandler.validateTrustedGitBridgeUrl(
@@ -355,17 +483,16 @@ async function pushSnapshot(req, res) {
     message: 'Accepted',
   })
 
-  // Process merge and deliver postback asynchronously with bounded concurrency
-  setImmediate(() => {
-    GitBridgePushHandler.enqueuePush({
-      userId,
-      projectId,
-      latestVerId,
-      files,
-      postbackUrl,
-    }).catch(err => {
-      logger.err({ err, projectId, userId }, 'unhandled error in git-bridge push')
-    })
+  // Register synchronously into activePushPromises before returning so
+  // GracefulShutdown cannot miss an accepted push in a setImmediate gap.
+  GitBridgePushHandler.enqueuePush({
+    userId,
+    projectId,
+    latestVerId,
+    files,
+    postbackUrl,
+  }).catch(err => {
+    logger.err({ err, projectId, userId }, 'unhandled error in git-bridge push')
   })
 }
 

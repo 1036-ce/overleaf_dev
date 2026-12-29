@@ -183,6 +183,7 @@ module.exports = {
       url: `http://${
         process.env.WEB_API_HOST || process.env.WEB_HOST || '127.0.0.1'
       }:${process.env.WEB_API_PORT || process.env.WEB_PORT || 3000}`,
+      urlForGitBridge: process.env.OVERLEAF_WEB_URL_FOR_GIT_BRIDGE,
       user: httpAuthUser,
       pass: httpAuthPass,
     },

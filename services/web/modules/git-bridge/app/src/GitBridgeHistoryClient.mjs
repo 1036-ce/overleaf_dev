@@ -145,10 +145,19 @@ export async function getSavedVersions(projectId) {
   })
 }
 
-export async function getSnapshotForVersion(projectId, version, blobBaseUrl) {
+export async function getSnapshotForVersion(
+  projectId,
+  version,
+  blobBaseUrl,
+  { signal } = {}
+) {
   const url = `${getProjectHistoryBaseUrl()}/project/${projectId}/version/${version}`
+  const timeoutSignal = AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS)
+  const combinedSignal = signal
+    ? AbortSignal.any([timeoutSignal, signal])
+    : timeoutSignal
   const snapshot = await fetchJson(url, {
-    signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS),
+    signal: combinedSignal,
   })
 
   const normalizedBase = blobBaseUrl.replace(/\/$/, '')

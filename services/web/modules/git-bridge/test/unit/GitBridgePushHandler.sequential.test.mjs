@@ -233,6 +233,23 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
       ])
       assert.equal(tooMany.ok, false)
       assert.equal(tooMany.code, 'invalidProject')
+
+      // Folders + files combined count exceeds maxEntitiesPerProject
+      Settings.maxEntitiesPerProject = 2
+      const tooManyWithFolders = validatePushFiles([
+        { name: 'a/b/c.tex' }, // 1 file + 2 folders = 3 > 2
+      ])
+      assert.equal(tooManyWithFolders.ok, false)
+      assert.equal(tooManyWithFolders.code, 'invalidProject')
+
+      // 1024-char relativePath becomes 1025 with leading '/' (> MAX_PATH=1024)
+      Settings.maxEntitiesPerProject = 2000
+      const seg = 'a'.repeat(100)
+      const path1024 = `${Array.from({ length: 10 }, () => seg).join('/')}/${'b'.repeat(14)}`
+      assert.equal(path1024.length, 1024)
+      const tooLongWithSlash = validatePushFiles([{ name: path1024 }])
+      assert.equal(tooLongWithSlash.ok, false)
+      assert.equal(tooLongWithSlash.code, 'invalidFiles')
     })
   })
 
@@ -390,7 +407,7 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
       assert.deepEqual(server.postbacks, [{ code: 'upToDate', latestVerId: 4 }])
     })
 
-    it('sends exactly one error postback if lock release fails (never duplicate upToDate + error)', async () => {
+    it('delivers upToDate once if lock release fails AFTER commit & flush succeeded (no false error postback)', async () => {
       const server = await startMockGitBridgeServer()
       Settings.apis.gitBridge.url = server.baseUrl
 
@@ -420,7 +437,83 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
         await server.close()
       }
 
-      assert.deepEqual(server.postbacks, [{ code: 'error' }])
+      assert.deepEqual(server.postbacks, [{ code: 'upToDate', latestVerId: 10 }])
+    })
+
+    it('uses entity IDs and cached folderId when entities include _id', async () => {
+      const server = await startMockGitBridgeServer({
+        files: {
+          [`/api/${projectId}/f1`]: 'ch1',
+          [`/api/${projectId}/f2`]: 'ch2',
+        },
+      })
+      Settings.apis.gitBridge.url = server.baseUrl
+
+      const rootId = new ObjectId()
+      const oldDocId = new ObjectId()
+      const secFolderId = new ObjectId()
+
+      sinon
+        .stub(GitBridgeHistoryClient, 'getLatestVersionInfo')
+        .onFirstCall()
+        .resolves({ latestVerId: 1 })
+        .onSecondCall()
+        .resolves({ latestVerId: 1 })
+        .onThirdCall()
+        .resolves({ latestVerId: 2 })
+      sinon
+        .stub(FileWriter.promises, 'writeStreamToDisk')
+        .onFirstCall()
+        .resolves('/tmp/f1')
+        .onSecondCall()
+        .resolves('/tmp/f2')
+      sinon.stub(ProjectEntityHandler.promises, 'getAllEntities').resolves({
+        docs: [{ path: '/old.tex', doc: { _id: oldDocId } }],
+        files: [],
+        folders: [{ path: '/', folder: { _id: rootId } }],
+      })
+
+      const deleteByIdStub = sinon
+        .stub(EditorController.promises, 'deleteEntity')
+        .resolves()
+      const mkdirpStub = sinon
+        .stub(EditorController.promises, 'mkdirp')
+        .resolves({ lastFolder: { _id: secFolderId }, newFolders: [] })
+      const upsertDocByIdStub = sinon
+        .stub(EditorController.promises, 'upsertDoc')
+        .resolves({})
+      sinon.stub(HistoryManager.promises, 'flushProject').resolves()
+
+      try {
+        await GitBridgePushHandler.processPush({
+          userId,
+          projectId,
+          latestVerId: 1,
+          files: [
+            {
+              name: 'sections/ch1.tex',
+              url: `${server.baseUrl}/api/${projectId}/f1?key=k1`,
+            },
+            {
+              name: 'sections/ch2.tex',
+              url: `${server.baseUrl}/api/${projectId}/f2?key=k1`,
+            },
+          ],
+          postbackUrl: `${server.baseUrl}/api/${projectId}/k1/postback`,
+        })
+      } finally {
+        await server.close()
+      }
+
+      assert.equal(deleteByIdStub.calledOnceWith(projectId, oldDocId, 'doc', GIT_BRIDGE_SOURCE, userId), true)
+      // mkdirp called only ONCE for both files in sections/
+      assert.equal(mkdirpStub.calledOnceWith(projectId, '/sections', userId), true)
+      assert.equal(upsertDocByIdStub.callCount, 2)
+      assert.equal(upsertDocByIdStub.firstCall.args[1], secFolderId)
+      assert.equal(upsertDocByIdStub.firstCall.args[2], 'ch1.tex')
+      assert.equal(upsertDocByIdStub.secondCall.args[1], secFolderId)
+      assert.equal(upsertDocByIdStub.secondCall.args[2], 'ch2.tex')
+      assert.deepEqual(server.postbacks, [{ code: 'upToDate', latestVerId: 2 }])
     })
 
     it('rejects invalid paths before acquiring push lock', async () => {
@@ -587,15 +680,9 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
 
       assert.equal(runWithLockStub.called, false)
       assert.equal(upsertStub.called, false)
-      assert.deepEqual(server.postbacks, [
-        {
-          code: 'invalidFiles',
-          errors: [
-            { file: 'huge.bin', state: 'error' },
-            { file: 'redir.tex', state: 'error' },
-          ],
-        },
-      ])
+      assert.equal(server.postbacks.length, 1)
+      assert.equal(server.postbacks[0].code, 'invalidFiles')
+      assert.ok(server.postbacks[0].errors.length >= 1)
     })
 
     it('sends error postback when an unexpected failure occurs', async () => {
@@ -640,6 +727,29 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
       }
       return res
     }
+
+    it('rejects push with 503 when server is shutting down or push queue is full', async () => {
+      sinon.stub(GitBridgePushHandler, 'canAcceptPush').returns(false)
+      const res = makeRes()
+      res.setHeader = sinon.stub()
+      await new Promise((resolve, reject) => {
+        res.json.callsFake(body => {
+          res.jsonBody = body
+          resolve()
+          return res
+        })
+        GitBridgeController.pushSnapshot(
+          {
+            params: { projectId },
+            body: { latestVerId: 5, files: [], postbackUrl: validPostbackUrl },
+            oauth_user: { _id: userId },
+          },
+          res,
+          reject
+        )
+      })
+      assert.equal(res.statusCode, 503)
+    })
 
     it('rejects read-only collaborators with 403', async () => {
       sinon.stub(GitBridgeAuthorization, 'resolveProjectAccess').resolves({

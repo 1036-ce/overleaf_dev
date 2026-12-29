@@ -17,14 +17,18 @@ export const GIT_BRIDGE_APP_ID = 'overleaf-git-bridge'
 export const GIT_BRIDGE_APP_NAME = 'Overleaf Git Bridge'
 export const DEFAULT_MAX_TOKENS_PER_USER = 10
 const LAST_USED_AT_THROTTLE_MS = 60_000
+const EXPIRED_TOKEN_RETENTION_SECONDS = 30 * 24 * 60 * 60 // 30 days
+const MAX_LAST_USED_CACHE_ENTRIES = 10_000
 const TOKEN_CREATE_LOCK_NAMESPACE = 'oauth2-token-create'
 
 let indexesEnsured = false
 let cachedGitBridgeApp = null
+const recentLastUsedWrites = new Map()
 
 export function resetCaches() {
   indexesEnsured = false
   cachedGitBridgeApp = null
+  recentLastUsedWrites.clear()
 }
 
 export class TokenLimitExceededError extends Error {
@@ -142,34 +146,48 @@ function isTestEnv() {
   return process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
 }
 
+async function safeCreateIndex(collection, spec, options) {
+  if (typeof collection?.createIndex !== 'function') {
+    return
+  }
+  try {
+    await collection.createIndex(spec, options)
+  } catch (err) {
+    logger.warn(
+      { err, indexName: options?.name },
+      'failed to ensure oauth2-server index (may already exist with different options)'
+    )
+  }
+}
+
 async function ensureIndexes() {
   if (indexesEnsured && !isTestEnv()) {
     return
   }
-  try {
-    if (typeof OauthApplication.collection?.createIndex === 'function') {
-      await OauthApplication.collection.createIndex(
-        { id: 1 },
-        { unique: true, name: 'id_1' }
-      )
+  await safeCreateIndex(
+    OauthApplication.collection,
+    { id: 1 },
+    { unique: true, name: 'id_1' }
+  )
+  await safeCreateIndex(
+    OauthAccessToken.collection,
+    { accessTokenPartial: 1 },
+    { sparse: true, name: 'accessTokenPartial_1' }
+  )
+  await safeCreateIndex(
+    OauthAccessToken.collection,
+    { user_id: 1, scope: 1, type: 1, createdAt: -1 },
+    { name: 'user_id_1_scope_1_type_1_createdAt_-1' }
+  )
+  await safeCreateIndex(
+    OauthAccessToken.collection,
+    { accessTokenExpiresAt: 1 },
+    {
+      expireAfterSeconds: EXPIRED_TOKEN_RETENTION_SECONDS,
+      name: 'accessTokenExpiresAt_ttl_30d',
     }
-    if (typeof OauthAccessToken.collection?.createIndex === 'function') {
-      await OauthAccessToken.collection.createIndex(
-        { accessTokenPartial: 1 },
-        { sparse: true, name: 'accessTokenPartial_1' }
-      )
-      await OauthAccessToken.collection.createIndex(
-        { user_id: 1, scope: 1, type: 1, createdAt: -1 },
-        { name: 'user_id_1_scope_1_type_1_createdAt_-1' }
-      )
-    }
-    indexesEnsured = true
-  } catch (err) {
-    logger.warn(
-      { err },
-      'failed to ensure oauth2-server indexes (may already exist with different options)'
-    )
-  }
+  )
+  indexesEnsured = true
 }
 
 async function ensureGitBridgeApplication() {
@@ -339,14 +357,6 @@ async function verifyAccessToken(rawToken) {
     return null
   }
 
-  const now = new Date()
-  if (
-    matchedDoc.accessTokenExpiresAt &&
-    new Date(matchedDoc.accessTokenExpiresAt) <= now
-  ) {
-    return { expired: true, tokenDoc: matchedDoc, user: null }
-  }
-
   const user = await User.findById(matchedDoc.user_id, {
     _id: 1,
     email: 1,
@@ -357,18 +367,49 @@ async function verifyAccessToken(rawToken) {
     return null
   }
 
-  const lastUsedMs = matchedDoc.lastUsedAt
+  const now = new Date()
+  if (
+    matchedDoc.accessTokenExpiresAt &&
+    new Date(matchedDoc.accessTokenExpiresAt) <= now
+  ) {
+    return { expired: true, tokenDoc: matchedDoc, user: null }
+  }
+
+  const tokenKey = matchedDoc._id?.toString()
+  const nowMs = now.getTime()
+  const dbLastUsedMs = matchedDoc.lastUsedAt
     ? new Date(matchedDoc.lastUsedAt).getTime()
     : 0
-  if (!lastUsedMs || now.getTime() - lastUsedMs >= LAST_USED_AT_THROTTLE_MS) {
+  const memLastUsedMs =
+    !isTestEnv() && tokenKey ? recentLastUsedWrites.get(tokenKey) || 0 : 0
+  const effectiveLastUsedMs = Math.max(dbLastUsedMs, memLastUsedMs)
+
+  if (
+    !effectiveLastUsedMs ||
+    nowMs - effectiveLastUsedMs >= LAST_USED_AT_THROTTLE_MS
+  ) {
+    if (!isTestEnv() && tokenKey) {
+      if (recentLastUsedWrites.size >= MAX_LAST_USED_CACHE_ENTRIES) {
+        recentLastUsedWrites.clear()
+      }
+      recentLastUsedWrites.set(tokenKey, nowMs)
+    }
+    const cutoff = new Date(nowMs - LAST_USED_AT_THROTTLE_MS)
     Promise.resolve(
       OauthAccessToken.updateOne(
-        { _id: matchedDoc._id },
+        {
+          _id: matchedDoc._id,
+          $or: [
+            { lastUsedAt: { $exists: false } },
+            { lastUsedAt: null },
+            { lastUsedAt: { $lte: cutoff } },
+          ],
+        },
         { $set: { lastUsedAt: now } }
       )
     ).catch(err => {
       logger.warn(
-        { err, tokenId: matchedDoc._id?.toString() },
+        { err, tokenId: tokenKey },
         'failed to update oauth access token lastUsedAt'
       )
     })

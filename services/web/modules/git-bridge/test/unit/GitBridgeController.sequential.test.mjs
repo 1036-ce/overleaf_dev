@@ -81,10 +81,9 @@ describe('GitBridgeController (read sync)', () => {
   it('returns 409 projectHasDotGit on getDoc, getSavedVers, getSnapshotForVersion, and pushSnapshot when project contains a .git folder', async () => {
     sinon.stub(GitBridgeAuthorization, 'resolveProjectAccess').resolves({
       exists: true,
-      project: { _id: projectId },
+      hasDotGit: true,
       privilegeLevel: PrivilegeLevels.OWNER,
     })
-    sinon.stub(GitBridgeAuthorization, 'projectHasDotGit').returns(true)
 
     for (const [handler, req] of [
       [
@@ -132,11 +131,11 @@ describe('GitBridgeController (read sync)', () => {
       .onFirstCall()
       .resolves({
         exists: true,
-        project: { _id: projectId },
+        hasDotGit: false,
         privilegeLevel: false,
       })
       .onSecondCall()
-      .resolves({ exists: false, project: null, privilegeLevel: false })
+      .resolves({ exists: false, hasDotGit: false, privilegeLevel: false })
 
     const res403 = makeRes()
     await new Promise((resolve, reject) => {
@@ -172,10 +171,9 @@ describe('GitBridgeController (read sync)', () => {
   it('returns latest doc info, saved versions, and version snapshot for authorized reader', async () => {
     sinon.stub(GitBridgeAuthorization, 'resolveProjectAccess').resolves({
       exists: true,
-      project: { _id: projectId },
+      hasDotGit: false,
       privilegeLevel: PrivilegeLevels.READ_ONLY,
     })
-    sinon.stub(GitBridgeAuthorization, 'projectHasDotGit').returns(false)
     sinon.stub(GitBridgeHistoryClient, 'getLatestVersionInfo').resolves({
       latestVerId: 7,
       latestVerAt: '2026-01-01T00:00:00.000Z',
@@ -328,5 +326,34 @@ describe('GitBridgeController (read sync)', () => {
       )
     })
     assert.equal(res404.statusCode, 404)
+  })
+
+  it('propagates upstream snapshot AbortError timeout to error middleware instead of swallowing as 499', async () => {
+    sinon.stub(GitBridgeAuthorization, 'resolveProjectAccess').resolves({
+      exists: true,
+      hasDotGit: false,
+      privilegeLevel: PrivilegeLevels.OWNER,
+    })
+    const timeoutErr = Object.assign(new Error('The operation was aborted'), {
+      name: 'AbortError',
+    })
+    sinon
+      .stub(GitBridgeHistoryClient, 'getSnapshotForVersion')
+      .rejects(timeoutErr)
+
+    const res = makeRes()
+    const nextErr = await new Promise(resolve => {
+      GitBridgeController.getSnapshotForVersion(
+        {
+          params: { projectId, version: '3' },
+          oauth_user: { _id: userId },
+          protocol: 'http',
+          get: () => 'sharelatex:80',
+        },
+        res,
+        err => resolve(err)
+      )
+    })
+    assert.equal(nextErr, timeoutErr)
   })
 })

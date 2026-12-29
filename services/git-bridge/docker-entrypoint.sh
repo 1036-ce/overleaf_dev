@@ -74,7 +74,7 @@ validate_uint GIT_BRIDGE_SWAPJOB_INTERVAL_MILLIS "$GIT_BRIDGE_SWAPJOB_INTERVAL_M
 validate_uint GIT_BRIDGE_SQLITE_HEAP_LIMIT_BYTES "$GIT_BRIDGE_SQLITE_HEAP_LIMIT_BYTES"
 
 umask 077
-perl -pe 's/\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/exists $ENV{$1} ? $ENV{$1} : (defined $2 ? $2 : "")/ge' \
+perl -pe 's/\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/(defined $ENV{$1} && length($ENV{$1})) ? $ENV{$1} : (defined $2 ? $2 : "")/ge' \
   "$TEMPLATE_FILE" > /conf/runtime.json
 chmod 600 /conf/runtime.json
 

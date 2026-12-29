@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import Settings from '@overleaf/settings'
 
-export const DEFAULT_BLOB_TOKEN_TTL_SECONDS = 15 * 60
+export const DEFAULT_BLOB_TOKEN_TTL_SECONDS = 30 * 60
 
 function getSigningSecret() {
   const opts = Settings.oauth2Server?.accessTokenEncryptorOptions

@@ -17,7 +17,14 @@ const Oauth2ServerModule = {
         if (!Settings.enableGitBridge) {
           return []
         }
-        return await Oauth2TokenManager.listPersonalTokens(userId)
+        const tokens = await Oauth2TokenManager.listPersonalTokens(userId)
+        return tokens.map(token => ({
+          _id: token.id,
+          accessTokenPartial: token.accessTokenPartial,
+          createdAt: token.createdAt,
+          accessTokenExpiresAt: token.expiresAt,
+          ...(token.lastUsedAt ? { lastUsedAt: token.lastUsedAt } : {}),
+        }))
       },
     },
   },

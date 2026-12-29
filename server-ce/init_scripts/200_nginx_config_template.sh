@@ -52,7 +52,8 @@ if [ -f "${nginx_template_file}" ]; then
     fi
     dns_resolver="${dns_resolver:-127.0.0.11}"
     case "${dns_resolver}" in
-      *:*) dns_resolver="[${dns_resolver}]" ;;
+      \[*\]) ;;
+      *:*:*) dns_resolver="[${dns_resolver}]" ;;
     esac
     echo "Nginx: enabling /git/ proxy to ${git_bridge_url} (resolver ${dns_resolver})"
     cat > "${git_bridge_conf}" <<EOF

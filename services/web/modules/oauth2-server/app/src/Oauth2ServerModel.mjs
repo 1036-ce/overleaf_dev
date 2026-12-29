@@ -1,4 +1,5 @@
 import OAuth2Server from '@node-oauth/oauth2-server'
+import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
 import Oauth2TokenManager, { GIT_BRIDGE_APP_ID } from './Oauth2TokenManager.mjs'
 
@@ -29,10 +30,10 @@ const Oauth2ServerModel = {
       if (err instanceof OAuth2Server.OAuthError) {
         throw err
       }
-      throw new OAuth2Server.ServerError(
-        err?.message || 'Internal OAuth2 verification error',
-        { code: 500 }
-      )
+      logger.err({ err }, 'internal error verifying oauth2 access token')
+      throw new OAuth2Server.ServerError('Internal OAuth2 verification error', {
+        code: 500,
+      })
     }
     if (!verified) {
       return null

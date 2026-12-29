@@ -17,6 +17,7 @@ describe('GitBridgeAuthorization', () => {
   let fakeProjectAccess
 
   beforeEach(() => {
+    GitBridgeAuthorization.resetDotGitCache()
     fakeProject = {
       _id: new ObjectId(projectId),
       rootFolder: [
@@ -50,6 +51,7 @@ describe('GitBridgeAuthorization', () => {
   })
 
   afterEach(() => {
+    GitBridgeAuthorization.resetDotGitCache()
     sinon.restore()
   })
 
@@ -71,11 +73,12 @@ describe('GitBridgeAuthorization', () => {
     assert.equal(ProjectGetter.promises.getProject.called, false)
   })
 
-  it('allows owner, readAndWrite, and readOnly members for read, restricts write to owner/RW, and skips rootFolder by default', async () => {
+  it('allows owner, RW, RO, and REVIEW for read, restricts write to owner/RW, ignores siteAdmin, and singleflights checkDotGit', async () => {
     for (const level of [
       PrivilegeLevels.OWNER,
       PrivilegeLevels.READ_AND_WRITE,
       PrivilegeLevels.READ_ONLY,
+      PrivilegeLevels.REVIEW,
     ]) {
       AuthorizationManager.promises.getPrivilegeLevelForProjectWithProjectAccess.resolves(
         level
@@ -85,39 +88,38 @@ describe('GitBridgeAuthorization', () => {
         projectId
       )
       assert.equal(result.exists, true)
-      assert.equal(result.project, null)
+      assert.equal(result.hasDotGit, false)
       assert.equal(
         GitBridgeAuthorization.canReadWithPrivilege(result.privilegeLevel),
         true
       )
       assert.equal(
         GitBridgeAuthorization.canWriteWithPrivilege(result.privilegeLevel),
-        level !== PrivilegeLevels.READ_ONLY
+        level === PrivilegeLevels.OWNER ||
+          level === PrivilegeLevels.READ_AND_WRITE
       )
     }
 
     assert.equal(ProjectGetter.promises.getProject.called, false)
     assert.equal(ProjectGetter.promises.getProjectWithoutLock.called, false)
-    assert.equal(
+    const authOpts =
       AuthorizationManager.promises.getPrivilegeLevelForProjectWithProjectAccess
-        .lastCall.args[4].ignorePublicAccess,
-      true
-    )
+        .lastCall.args[4]
+    assert.equal(authOpts.ignorePublicAccess, true)
+    assert.equal(authOpts.ignoreSiteAdmin, true)
 
-    // When includeRootFolder is requested, uses getProjectWithoutLock with { rootFolder: 1 }
-    const withRoot = await GitBridgeAuthorization.resolveProjectAccess(
-      userId,
-      projectId,
-      { includeRootFolder: true }
-    )
-    assert.equal(withRoot.exists, true)
-    assert.equal(withRoot.project, fakeProject)
+    // Parallel checkProjectHasDotGit calls coalesce into a single lock-free DB read
+    const results = await Promise.all([
+      GitBridgeAuthorization.checkProjectHasDotGit(projectId),
+      GitBridgeAuthorization.checkProjectHasDotGit(projectId),
+      GitBridgeAuthorization.checkProjectHasDotGit(projectId),
+    ])
+    assert.equal(results.every(r => r.exists && !r.hasDotGit), true)
     assert.equal(ProjectGetter.promises.getProject.called, false)
-    assert.equal(
-      ProjectGetter.promises.getProjectWithoutLock.calledOnceWith(projectId, {
-        rootFolder: 1,
-      }),
-      true
+    assert.equal(ProjectGetter.promises.getProjectWithoutLock.calledOnce, true)
+    assert.deepEqual(
+      ProjectGetter.promises.getProjectWithoutLock.firstCall.args,
+      [projectId, { rootFolder: 1 }]
     )
   })
 

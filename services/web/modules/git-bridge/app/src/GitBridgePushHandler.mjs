@@ -1,4 +1,5 @@
 import fsPromises from 'node:fs/promises'
+import path from 'node:path'
 import Settings from '@overleaf/settings'
 import logger from '@overleaf/logger'
 import { fetchNothing, fetchStream } from '@overleaf/fetch-utils'
@@ -22,6 +23,7 @@ const DEFAULT_MAX_ENTITIES = 2000
 const FILE_DOWNLOAD_TIMEOUT_MS = 60_000
 const FILE_DOWNLOAD_CONCURRENCY = 4
 const DEFAULT_MAX_CONCURRENT_PUSHES = 4
+const DEFAULT_MAX_QUEUED_PUSHES = 32
 const URL_SEGMENT_RE = /^[A-Za-z0-9._-]+$/
 const RAW_TRAVERSAL_RE = /(^|[/\\])\.\.([/\\]|$)|%2e%2e|\\/i
 
@@ -43,6 +45,26 @@ function getPushLockManager() {
         : LockManager
   }
   return pushLockManagerInstance
+}
+
+function getMaxConcurrentPushes() {
+  return (
+    Settings.gitBridge?.maxConcurrentPushes || DEFAULT_MAX_CONCURRENT_PUSHES
+  )
+}
+
+function getMaxQueuedPushes() {
+  return Settings.gitBridge?.maxQueuedPushes || DEFAULT_MAX_QUEUED_PUSHES
+}
+
+export function canAcceptPush() {
+  if (Settings.shuttingDown) {
+    return false
+  }
+  return (
+    activePushCount + pushWaiters.length <
+    getMaxConcurrentPushes() + getMaxQueuedPushes()
+  )
 }
 
 function normalizeRelativePath(rawName) {
@@ -160,6 +182,14 @@ function getAncestorFolderPaths(leadingSlashPath) {
   return ancestors
 }
 
+function getParentFolderPath(leadingSlashPath) {
+  const idx = leadingSlashPath.lastIndexOf('/')
+  if (idx <= 0) {
+    return '/'
+  }
+  return leadingSlashPath.slice(0, idx)
+}
+
 function buildCleanPathSuggestion(relativePath) {
   const segments = relativePath.split('/').filter(Boolean)
   if (segments.length === 0) {
@@ -170,7 +200,7 @@ function buildCleanPathSuggestion(relativePath) {
     !cleaned ||
     cleaned === relativePath ||
     DOT_GIT_SEGMENT_RE.test(cleaned) ||
-    !SafePath.isAllowedLength(cleaned) ||
+    !SafePath.isAllowedLength(`/${cleaned}`) ||
     !SafePath.isCleanPath(cleaned)
   ) {
     return null
@@ -214,7 +244,7 @@ export function validatePushFiles(files) {
     }
 
     if (
-      !SafePath.isAllowedLength(relativePath) ||
+      !SafePath.isAllowedLength(`/${relativePath}`) ||
       segments.some(seg => SafePath.isBlockedFilename(seg)) ||
       !SafePath.isCleanPath(relativePath)
     ) {
@@ -274,6 +304,17 @@ export function validatePushFiles(files) {
     }
   }
 
+  // MongoDB's _countElements counts folders + docs + files against maxEntitiesPerProject
+  if (acceptedEntries.length + seenLowerDirs.size > maxEntities) {
+    return {
+      ok: false,
+      code: 'invalidProject',
+      errors: [
+        `Project exceeds maximum allowed file and folder count (${maxEntities})`,
+      ],
+    }
+  }
+
   return { ok: true }
 }
 
@@ -317,9 +358,10 @@ async function downloadChangedFiles(projectId, files) {
   const results = new Array(filesToDownload.length)
   const maxSizeBytes = Settings.maxUploadSize
   let cursor = 0
+  let hadError = false
 
   async function worker() {
-    while (cursor < filesToDownload.length) {
+    while (cursor < filesToDownload.length && !hadError) {
       const index = cursor++
       const file = filesToDownload[index]
       const urlCheck = validateTrustedGitBridgeUrl(file.url, projectId, 'file')
@@ -329,6 +371,7 @@ async function downloadChangedFiles(projectId, files) {
           'rejected untrusted file download URL in git-bridge push'
         )
         results[index] = { error: { file: file.name, state: 'error' } }
+        hadError = true
         continue
       }
       const relativePath = normalizeRelativePath(file.name)
@@ -358,6 +401,7 @@ async function downloadChangedFiles(projectId, files) {
           )
         }
         results[index] = { error: { file: file.name, state: 'error' } }
+        hadError = true
       }
     }
   }
@@ -377,14 +421,24 @@ async function downloadChangedFiles(projectId, files) {
   return { downloaded, fileErrors }
 }
 
-async function deleteEntityStrict(userId, projectId, entityPath) {
+async function deleteEntityStrict(userId, projectId, entityInfo) {
   try {
-    await EditorController.promises.deleteEntityWithPath(
-      projectId,
-      entityPath,
-      GIT_BRIDGE_SOURCE,
-      userId
-    )
+    if (entityInfo.entityId && entityInfo.entityType) {
+      await EditorController.promises.deleteEntity(
+        projectId,
+        entityInfo.entityId,
+        entityInfo.entityType,
+        GIT_BRIDGE_SOURCE,
+        userId
+      )
+    } else {
+      await EditorController.promises.deleteEntityWithPath(
+        projectId,
+        entityInfo.path,
+        GIT_BRIDGE_SOURCE,
+        userId
+      )
+    }
   } catch (err) {
     if (err instanceof Errors.NotFoundError) {
       return
@@ -393,12 +447,29 @@ async function deleteEntityStrict(userId, projectId, entityPath) {
   }
 }
 
+async function ensureFolderId(projectId, userId, folderPath, folderIdByPath) {
+  if (folderIdByPath.has(folderPath)) {
+    return folderIdByPath.get(folderPath)
+  }
+  const { lastFolder } = await EditorController.promises.mkdirp(
+    projectId,
+    folderPath,
+    userId
+  )
+  const folderId = lastFolder?._id
+  if (folderId) {
+    folderIdByPath.set(folderPath, folderId)
+  }
+  return folderId
+}
+
 async function upsertDownloadedEntity(
   userId,
   projectId,
   leadingSlashPath,
   fsPath,
-  existingFileType
+  existingFileType,
+  folderIdByPath
 ) {
   const { binary, encoding } = await FileTypeManager.promises.getType(
     leadingSlashPath,
@@ -409,27 +480,57 @@ async function upsertDownloadedEntity(
   const targetType =
     existingFileType === 'file' ? 'file' : isBinary ? 'file' : 'doc'
 
+  const parentDir = getParentFolderPath(leadingSlashPath)
+  const basename = path.posix.basename(leadingSlashPath)
+  const folderId =
+    folderIdByPath.size > 0
+      ? await ensureFolderId(projectId, userId, parentDir, folderIdByPath)
+      : null
+
   if (targetType === 'file') {
-    await EditorController.promises.upsertFileWithPath(
-      projectId,
-      leadingSlashPath,
-      fsPath,
-      null,
-      GIT_BRIDGE_SOURCE,
-      userId
-    )
+    if (folderId) {
+      await EditorController.promises.upsertFile(
+        projectId,
+        folderId,
+        basename,
+        fsPath,
+        null,
+        GIT_BRIDGE_SOURCE,
+        userId
+      )
+    } else {
+      await EditorController.promises.upsertFileWithPath(
+        projectId,
+        leadingSlashPath,
+        fsPath,
+        null,
+        GIT_BRIDGE_SOURCE,
+        userId
+      )
+    }
     return 'file'
   }
 
   const content = await fsPromises.readFile(fsPath, 'utf8')
   const docLines = (content ?? '').split(/\r\n|\n|\r/)
-  await EditorController.promises.upsertDocWithPath(
-    projectId,
-    leadingSlashPath,
-    docLines,
-    GIT_BRIDGE_SOURCE,
-    userId
-  )
+  if (folderId) {
+    await EditorController.promises.upsertDoc(
+      projectId,
+      folderId,
+      basename,
+      docLines,
+      GIT_BRIDGE_SOURCE,
+      userId
+    )
+  } else {
+    await EditorController.promises.upsertDocWithPath(
+      projectId,
+      leadingSlashPath,
+      docLines,
+      GIT_BRIDGE_SOURCE,
+      userId
+    )
+  }
   return 'doc'
 }
 
@@ -446,12 +547,35 @@ async function applyProjectChanges(
     folders: existingFolders,
   } = await ProjectEntityHandler.promises.getAllEntities(projectId)
 
-  const existingTypeByPath = new Map()
-  for (const doc of docs || []) {
-    existingTypeByPath.set(doc.path, 'doc')
+  const existingEntityByPath = new Map()
+  for (const docEntry of docs || []) {
+    existingEntityByPath.set(docEntry.path, {
+      path: docEntry.path,
+      entityType: 'doc',
+      entityId: docEntry.doc?._id ?? null,
+    })
   }
-  for (const file of existingFiles || []) {
-    existingTypeByPath.set(file.path, 'file')
+  for (const fileEntry of existingFiles || []) {
+    existingEntityByPath.set(fileEntry.path, {
+      path: fileEntry.path,
+      entityType: 'file',
+      entityId: fileEntry.file?._id ?? null,
+    })
+  }
+
+  const folderIdByPath = new Map()
+  const existingFolderEntries = []
+  for (const folderEntry of existingFolders || []) {
+    if (folderEntry?.path) {
+      existingFolderEntries.push({
+        path: folderEntry.path,
+        entityType: 'folder',
+        entityId: folderEntry.folder?._id ?? null,
+      })
+      if (folderEntry.folder?._id) {
+        folderIdByPath.set(folderEntry.path, folderEntry.folder._id)
+      }
+    }
   }
 
   const targetPathSet = new Set(
@@ -469,15 +593,12 @@ async function applyProjectChanges(
     }
   }
 
-  const existingPaths = [...existingTypeByPath.keys()]
-
-  // 1. Delete removed docs and files first to avoid file/folder collisions and
-  //    case-only folder rename data loss.
+  // 1. Delete removed docs and files first (using pre-fetched IDs when available)
   const touchedAncestorFolders = new Set()
-  for (const existingPath of existingPaths) {
+  for (const [existingPath, entityInfo] of existingEntityByPath.entries()) {
     if (!targetPathSet.has(existingPath)) {
-      await deleteEntityStrict(userId, projectId, existingPath)
-      existingTypeByPath.delete(existingPath)
+      await deleteEntityStrict(userId, projectId, entityInfo)
+      existingEntityByPath.delete(existingPath)
       for (const ancestor of getAncestorFolderPaths(existingPath)) {
         touchedAncestorFolders.add(ancestor)
       }
@@ -486,9 +607,8 @@ async function applyProjectChanges(
 
   // 2. Prune folders that became empty due to deletions or conflict with
   //    target files/case-renamed folders, deepest-first.
-  const foldersToDelete = (existingFolders || [])
-    .map(f => f.path)
-    .filter(folderPath => {
+  const foldersToDelete = existingFolderEntries
+    .filter(({ path: folderPath }) => {
       if (!folderPath || folderPath === '/') {
         return false
       }
@@ -502,25 +622,31 @@ async function applyProjectChanges(
         neededFoldersLower.has(lowerFolder)
       )
     })
-    .sort((a, b) => b.split('/').length - a.split('/').length)
+    .sort((a, b) => b.path.split('/').length - a.path.split('/').length)
 
-  for (const folderPath of foldersToDelete) {
-    await deleteEntityStrict(userId, projectId, folderPath)
+  for (const folderInfo of foldersToDelete) {
+    await deleteEntityStrict(userId, projectId, folderInfo)
+    folderIdByPath.delete(folderInfo.path)
   }
 
-  // 3. Upsert changed/added files directly using pre-fetched entity types (O(N)
-  //    instead of re-fetching full Project per file) and unlink each temp file
-  //    as soon as it is merged to minimize peak disk usage.
+  // 3. Upsert changed/added files directly via cached folderId + entity types
+  //    and unlink each temp file immediately after merge.
   for (const item of downloaded) {
-    const existingType = existingTypeByPath.get(item.leadingSlashPath) ?? null
+    const existingType =
+      existingEntityByPath.get(item.leadingSlashPath)?.entityType ?? null
     const finalType = await upsertDownloadedEntity(
       userId,
       projectId,
       item.leadingSlashPath,
       item.fsPath,
-      existingType
+      existingType,
+      folderIdByPath
     )
-    existingTypeByPath.set(item.leadingSlashPath, finalType)
+    existingEntityByPath.set(item.leadingSlashPath, {
+      path: item.leadingSlashPath,
+      entityType: finalType,
+      entityId: null,
+    })
     remainingTempPaths.delete(item.fsPath)
     await unlinkTempFile(item.fsPath)
   }
@@ -548,6 +674,7 @@ export async function processPush({
 
   const remainingTempPaths = new Set()
   let postbackPayload
+  let committedPayload = null
 
   try {
     // 1. Validate target file paths and limits outside the lock (pure CPU)
@@ -610,18 +737,27 @@ export async function processPush({
               const updatedInfo =
                 await GitBridgeHistoryClient.getLatestVersionInfo(projectId)
 
-              return {
+              committedPayload = {
                 code: 'upToDate',
                 latestVerId: updatedInfo.latestVerId,
               }
+              return committedPayload
             }
           )
         }
       }
     }
   } catch (err) {
-    logger.err({ err, projectId, userId }, 'error processing git-bridge push')
-    postbackPayload = { code: 'error' }
+    if (committedPayload) {
+      logger.warn(
+        { err, projectId, userId },
+        'git-bridge push lock release error after commit & flush succeeded; delivering upToDate'
+      )
+      postbackPayload = committedPayload
+    } else {
+      logger.err({ err, projectId, userId }, 'error processing git-bridge push')
+      postbackPayload = { code: 'error' }
+    }
   } finally {
     await cleanupTempFiles(remainingTempPaths)
   }
@@ -632,34 +768,91 @@ export async function processPush({
   }
 }
 
-export async function enqueuePush(params) {
-  const maxConcurrent =
-    Settings.gitBridge?.maxConcurrentPushes || DEFAULT_MAX_CONCURRENT_PUSHES
-  if (activePushCount >= maxConcurrent) {
-    await new Promise(resolve => pushWaiters.push(resolve))
-  }
-  activePushCount++
-  const pushPromise = processPush(params).finally(() => {
-    activePushCount--
-    activePushPromises.delete(pushPromise)
-    const next = pushWaiters.shift()
-    if (next) {
-      next()
+function releasePushSlot() {
+  while (pushWaiters.length > 0) {
+    const waiter = pushWaiters.shift()
+    if (!waiter.cancelled) {
+      // Direct slot hand-off without decrementing activePushCount
+      waiter.resolve()
+      return
     }
+  }
+  activePushCount--
+}
+
+export function enqueuePush(params) {
+  const taskPromise = (async () => {
+    if (Settings.shuttingDown) {
+      await sendPostback(params.postbackUrl, { code: 'error' })
+      return
+    }
+
+    const maxConcurrent = getMaxConcurrentPushes()
+    let acquired = false
+
+    if (activePushCount < maxConcurrent) {
+      activePushCount++
+      acquired = true
+    } else {
+      if (pushWaiters.length >= getMaxQueuedPushes()) {
+        logger.warn(
+          { projectId: params.projectId },
+          'git-bridge push queue full; sending error postback'
+        )
+        await sendPostback(params.postbackUrl, { code: 'error' })
+        return
+      }
+      const granted = await new Promise(resolve => {
+        pushWaiters.push({
+          resolve: () => resolve(true),
+          cancel: () => resolve(false),
+          cancelled: false,
+          params,
+        })
+      })
+      if (!granted || Settings.shuttingDown) {
+        if (granted) {
+          releasePushSlot()
+        }
+        await sendPostback(params.postbackUrl, { code: 'error' })
+        return
+      }
+      acquired = true
+    }
+
+    try {
+      await processPush(params)
+    } finally {
+      if (acquired) {
+        releasePushSlot()
+      }
+    }
+  })()
+
+  const tracked = taskPromise.finally(() => {
+    activePushPromises.delete(tracked)
   })
-  activePushPromises.add(pushPromise)
-  return pushPromise
+  activePushPromises.add(tracked)
+  return tracked
 }
 
 export async function drainActivePushes() {
-  if (activePushPromises.size === 0) {
-    return
+  while (pushWaiters.length > 0 || activePushPromises.size > 0) {
+    // Fast-fail queued pushes that have not started so git-bridge does not wait 360s
+    while (pushWaiters.length > 0) {
+      const waiter = pushWaiters.shift()
+      waiter.cancelled = true
+      waiter.cancel()
+    }
+    if (activePushPromises.size > 0) {
+      await Promise.allSettled([...activePushPromises])
+    }
   }
-  await Promise.allSettled([...activePushPromises])
 }
 
 export default {
   GIT_BRIDGE_SOURCE,
+  canAcceptPush,
   validateTrustedGitBridgeUrl,
   validatePushFiles,
   sendPostback,
