@@ -46,11 +46,19 @@ if [ -f "${nginx_template_file}" ]; then
       echo "Nginx: invalid OVERLEAF_GIT_BRIDGE_URL: ${git_bridge_url}" >&2
       exit 1
     fi
-    echo "Nginx: enabling /git/ proxy to ${git_bridge_url}"
+    dns_resolver="${NGINX_DNS_RESOLVER:-}"
+    if [ -z "${dns_resolver}" ] && [ -r /etc/resolv.conf ]; then
+      dns_resolver="$(awk '/^nameserver[[:space:]]+/ { print $2; exit }' /etc/resolv.conf)"
+    fi
+    dns_resolver="${dns_resolver:-127.0.0.11}"
+    case "${dns_resolver}" in
+      *:*) dns_resolver="[${dns_resolver}]" ;;
+    esac
+    echo "Nginx: enabling /git/ proxy to ${git_bridge_url} (resolver ${dns_resolver})"
     cat > "${git_bridge_conf}" <<EOF
 location ^~ /git/ {
 	location ~* "^/git/[0-9a-f]{24}(?:\.git)?(?:/.*)?\$" {
-		resolver 127.0.0.11 ipv6=off valid=30s;
+		resolver ${dns_resolver} ipv6=off valid=30s;
 		set \$git_bridge_upstream "${git_bridge_url}";
 		rewrite ^/git/(.*)\$ /\$1 break;
 		proxy_pass \$git_bridge_upstream;

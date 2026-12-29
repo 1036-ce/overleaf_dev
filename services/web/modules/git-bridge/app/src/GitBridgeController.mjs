@@ -4,6 +4,7 @@ import { RequestFailedError } from '@overleaf/fetch-utils'
 import Settings from '@overleaf/settings'
 import logger from '@overleaf/logger'
 import { parseReq, z } from '../../../../app/src/infrastructure/Validation.mjs'
+import ProjectGetter from '../../../../app/src/Features/Project/ProjectGetter.mjs'
 import HistoryManager from '../../../../app/src/Features/History/HistoryManager.mjs'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import GitBridgeAuthorization from './GitBridgeAuthorization.mjs'
@@ -12,6 +13,26 @@ import GitBridgeBlobSigner from './GitBridgeBlobSigner.mjs'
 import GitBridgePushHandler from './GitBridgePushHandler.mjs'
 
 const projectIdSchema = z.string().regex(/^[0-9a-f]{24}$/i, 'Invalid projectId')
+const MAX_CONCURRENT_SNAPSHOTS = 8
+
+let activeSnapshotCount = 0
+const snapshotWaiters = []
+
+async function runWithSnapshotLimit(fn) {
+  if (activeSnapshotCount >= MAX_CONCURRENT_SNAPSHOTS) {
+    await new Promise(resolve => snapshotWaiters.push(resolve))
+  }
+  activeSnapshotCount++
+  try {
+    return await fn()
+  } finally {
+    activeSnapshotCount--
+    const next = snapshotWaiters.shift()
+    if (next) {
+      next()
+    }
+  }
+}
 
 const docParamsSchema = z.object({
   params: z.object({
@@ -87,10 +108,17 @@ function resolveBlobBaseUrl(req) {
   return Settings.apis?.web?.url || 'http://127.0.0.1:3000'
 }
 
-async function authorizeReadAccess(req, res, projectId) {
+async function authorizeReadAccess(
+  req,
+  res,
+  projectId,
+  { includeRootFolder = false } = {}
+) {
   const userId = req.oauth_user?._id
   const { exists, project, privilegeLevel } =
-    await GitBridgeAuthorization.resolveProjectAccess(userId, projectId)
+    await GitBridgeAuthorization.resolveProjectAccess(userId, projectId, {
+      includeRootFolder,
+    })
 
   if (!exists) {
     res.status(404).json({ status: 404, message: 'Not Found' })
@@ -107,7 +135,9 @@ async function getDoc(req, res) {
   const { params } = parseReq(req, docParamsSchema)
   const { projectId } = params
 
-  const access = await authorizeReadAccess(req, res, projectId)
+  const access = await authorizeReadAccess(req, res, projectId, {
+    includeRootFolder: true,
+  })
   if (!access) {
     return
   }
@@ -154,10 +184,12 @@ async function getSnapshotForVersion(req, res) {
 
   const blobBaseUrl = resolveBlobBaseUrl(req)
   try {
-    const snapshot = await GitBridgeHistoryClient.getSnapshotForVersion(
-      projectId,
-      version,
-      blobBaseUrl
+    const snapshot = await runWithSnapshotLimit(() =>
+      GitBridgeHistoryClient.getSnapshotForVersion(
+        projectId,
+        version,
+        blobBaseUrl
+      )
     )
     return res.status(200).json(snapshot)
   } catch (err) {
@@ -180,15 +212,22 @@ async function getBlob(req, res) {
   }
 
   try {
-    const blob = await HistoryManager.promises.requestBlobWithProjectId(
+    const project = await ProjectGetter.promises.getProjectWithoutLock(
       projectId,
-      hash
+      { 'overleaf.history.id': 1 }
     )
+    const historyId = project?.overleaf?.history?.id
+    if (historyId == null) {
+      return res.status(404).json({ status: 404, message: 'Not Found' })
+    }
+
+    const blob = await HistoryManager.promises.requestBlob(historyId, hash)
     if (Number.isFinite(blob.contentLength)) {
       res.setHeader('Content-Length', String(blob.contentLength))
     }
     res.setHeader('Content-Type', 'application/octet-stream')
     res.setHeader('Cache-Control', 'private, max-age=300')
+    res.setHeader('X-Accel-Buffering', 'no')
     await pipeline(blob.stream, res)
   } catch (err) {
     if (err instanceof Errors.NotFoundError) {
@@ -282,9 +321,9 @@ async function pushSnapshot(req, res) {
     message: 'Accepted',
   })
 
-  // Process merge and deliver postback asynchronously after responding
+  // Process merge and deliver postback asynchronously with bounded concurrency
   setImmediate(() => {
-    GitBridgePushHandler.processPush({
+    GitBridgePushHandler.enqueuePush({
       userId,
       projectId,
       latestVerId,

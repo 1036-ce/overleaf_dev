@@ -1,4 +1,5 @@
 import logger from '@overleaf/logger'
+import AsyncLocalStorage from '../../../../app/src/infrastructure/AsyncLocalStorage.mjs'
 import AuthenticationController from '../../../../app/src/Features/Authentication/AuthenticationController.mjs'
 import { GIT_BRIDGE_SCOPE } from '../../../oauth2-server/app/src/Oauth2TokenManager.mjs'
 import GitBridgeController from './GitBridgeController.mjs'
@@ -6,6 +7,7 @@ import GitBridgeController from './GitBridgeController.mjs'
 function mountRoutes(router) {
   const oauthReadHandlers = [
     GitBridgeController.ensureGitBridgeEnabled,
+    AsyncLocalStorage.middleware,
     AuthenticationController.requireOauth(GIT_BRIDGE_SCOPE),
   ]
 
@@ -37,6 +39,7 @@ function mountRoutes(router) {
   router.get(
     '/api/v0/docs/:projectId/blobs/:hash',
     GitBridgeController.ensureGitBridgeEnabled,
+    AsyncLocalStorage.middleware,
     GitBridgeController.getBlob
   )
 }

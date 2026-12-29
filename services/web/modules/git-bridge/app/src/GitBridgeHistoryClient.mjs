@@ -4,6 +4,10 @@ import { ObjectId } from '../../../../app/src/infrastructure/mongodb.mjs'
 import { User } from '../../../../app/src/models/User.mjs'
 import GitBridgeBlobSigner from './GitBridgeBlobSigner.mjs'
 
+const VERSION_TIMEOUT_MS = 30_000
+const LABELS_TIMEOUT_MS = 30_000
+const SNAPSHOT_TIMEOUT_MS = 120_000
+
 function getProjectHistoryBaseUrl() {
   return Settings.apis.project_history.url.replace(/\/$/, '')
 }
@@ -71,7 +75,9 @@ function toIsoStringOrNull(value) {
 
 export async function getLatestVersionInfo(projectId) {
   const url = `${getProjectHistoryBaseUrl()}/project/${projectId}/version`
-  const versionInfo = await fetchJson(url)
+  const versionInfo = await fetchJson(url, {
+    signal: AbortSignal.timeout(VERSION_TIMEOUT_MS),
+  })
 
   const latestVerId = Number(versionInfo.version)
   const latestVerAt = toIsoStringOrNull(versionInfo.timestamp)
@@ -79,10 +85,16 @@ export async function getLatestVersionInfo(projectId) {
   const authorIds = Array.isArray(versionInfo.v2Authors)
     ? versionInfo.v2Authors
     : []
-  const lastAuthorId =
-    authorIds.length > 0 ? authorIds[authorIds.length - 1] : null
+  let lastAuthorId = null
+  for (let i = authorIds.length - 1; i >= 0; i--) {
+    const candidate = authorIds[i] != null ? String(authorIds[i]) : null
+    if (candidate && ObjectId.isValid(candidate)) {
+      lastAuthorId = candidate
+      break
+    }
+  }
   const usersById = await loadUsersByIds(lastAuthorId ? [lastAuthorId] : [])
-  const authorDoc = lastAuthorId ? usersById.get(String(lastAuthorId)) : null
+  const authorDoc = lastAuthorId ? usersById.get(lastAuthorId) : null
 
   const response = {
     latestVerId,
@@ -98,7 +110,9 @@ export async function getSavedVersions(projectId) {
   const url = `${getProjectHistoryBaseUrl()}/project/${projectId}/labels`
   let labels
   try {
-    labels = await fetchJson(url)
+    labels = await fetchJson(url, {
+      signal: AbortSignal.timeout(LABELS_TIMEOUT_MS),
+    })
   } catch (err) {
     if (err instanceof RequestFailedError && err.response?.status === 404) {
       return []
@@ -133,7 +147,9 @@ export async function getSavedVersions(projectId) {
 
 export async function getSnapshotForVersion(projectId, version, blobBaseUrl) {
   const url = `${getProjectHistoryBaseUrl()}/project/${projectId}/version/${version}`
-  const snapshot = await fetchJson(url)
+  const snapshot = await fetchJson(url, {
+    signal: AbortSignal.timeout(SNAPSHOT_TIMEOUT_MS),
+  })
 
   const normalizedBase = blobBaseUrl.replace(/\/$/, '')
   const srcs = []

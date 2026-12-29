@@ -7,27 +7,45 @@ import PrivilegeLevels from '../../../../app/src/Features/Authorization/Privileg
 import CollaboratorsGetter from '../../../../app/src/Features/Collaborators/CollaboratorsGetter.mjs'
 import ProjectGetter from '../../../../app/src/Features/Project/ProjectGetter.mjs'
 import ProjectEntityHandler from '../../../../app/src/Features/Project/ProjectEntityHandler.mjs'
+import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import GitBridgeAuthorization from '../../app/src/GitBridgeAuthorization.mjs'
 
 describe('GitBridgeAuthorization', () => {
   const userId = new ObjectId().toString()
   const projectId = new ObjectId().toString()
   let fakeProject
+  let fakeProjectAccess
 
   beforeEach(() => {
     fakeProject = {
       _id: new ObjectId(projectId),
-      rootFolder: [{ _id: new ObjectId(), name: 'rootFolder', docs: [], fileRefs: [], folders: [] }],
+      rootFolder: [
+        {
+          _id: new ObjectId(),
+          name: 'rootFolder',
+          docs: [],
+          fileRefs: [],
+          folders: [],
+        },
+      ],
     }
-    sinon.stub(ProjectGetter.promises, 'getProject').resolves(fakeProject)
-    sinon.stub(CollaboratorsGetter.promises, 'getProjectAccess').resolves({
+    fakeProjectAccess = {
       isUserTokenMember: sinon.stub().returns(false),
-    })
+      isUserInvitedMember: sinon.stub().returns(true),
+    }
+
+    sinon.stub(ProjectGetter.promises, 'getProject').resolves(fakeProject)
     sinon
-      .stub(CollaboratorsGetter.promises, 'isUserInvitedMemberOfProject')
-      .resolves(false)
+      .stub(ProjectGetter.promises, 'getProjectWithoutLock')
+      .resolves(fakeProject)
     sinon
-      .stub(AuthorizationManager.promises, 'getPrivilegeLevelForProject')
+      .stub(CollaboratorsGetter.promises, 'getProjectAccess')
+      .resolves(fakeProjectAccess)
+    sinon
+      .stub(
+        AuthorizationManager.promises,
+        'getPrivilegeLevelForProjectWithProjectAccess'
+      )
       .resolves(PrivilegeLevels.OWNER)
   })
 
@@ -35,33 +53,39 @@ describe('GitBridgeAuthorization', () => {
     sinon.restore()
   })
 
-  it('returns exists=false for missing or invalid project IDs', async () => {
+  it('returns exists=false for missing or invalid project IDs without acquiring global lock', async () => {
     const invalid = await GitBridgeAuthorization.resolveProjectAccess(
       userId,
       'not-an-object-id'
     )
     assert.equal(invalid.exists, false)
 
-    ProjectGetter.promises.getProject.resolves(null)
+    CollaboratorsGetter.promises.getProjectAccess.rejects(
+      new Errors.NotFoundError('project not found')
+    )
     const missing = await GitBridgeAuthorization.resolveProjectAccess(
       userId,
       projectId
     )
     assert.equal(missing.exists, false)
+    assert.equal(ProjectGetter.promises.getProject.called, false)
   })
 
-  it('allows owner, readAndWrite, and readOnly members for read, and restricts write to owner/RW', async () => {
+  it('allows owner, readAndWrite, and readOnly members for read, restricts write to owner/RW, and skips rootFolder by default', async () => {
     for (const level of [
       PrivilegeLevels.OWNER,
       PrivilegeLevels.READ_AND_WRITE,
       PrivilegeLevels.READ_ONLY,
     ]) {
-      AuthorizationManager.promises.getPrivilegeLevelForProject.resolves(level)
+      AuthorizationManager.promises.getPrivilegeLevelForProjectWithProjectAccess.resolves(
+        level
+      )
       const result = await GitBridgeAuthorization.resolveProjectAccess(
         userId,
         projectId
       )
       assert.equal(result.exists, true)
+      assert.equal(result.project, null)
       assert.equal(
         GitBridgeAuthorization.canReadWithPrivilege(result.privilegeLevel),
         true
@@ -72,18 +96,34 @@ describe('GitBridgeAuthorization', () => {
       )
     }
 
+    assert.equal(ProjectGetter.promises.getProject.called, false)
+    assert.equal(ProjectGetter.promises.getProjectWithoutLock.called, false)
     assert.equal(
-      AuthorizationManager.promises.getPrivilegeLevelForProject.lastCall.args[3]
-        .ignorePublicAccess,
+      AuthorizationManager.promises.getPrivilegeLevelForProjectWithProjectAccess
+        .lastCall.args[4].ignorePublicAccess,
+      true
+    )
+
+    // When includeRootFolder is requested, uses getProjectWithoutLock with { rootFolder: 1 }
+    const withRoot = await GitBridgeAuthorization.resolveProjectAccess(
+      userId,
+      projectId,
+      { includeRootFolder: true }
+    )
+    assert.equal(withRoot.exists, true)
+    assert.equal(withRoot.project, fakeProject)
+    assert.equal(ProjectGetter.promises.getProject.called, false)
+    assert.equal(
+      ProjectGetter.promises.getProjectWithoutLock.calledOnceWith(projectId, {
+        rootFolder: 1,
+      }),
       true
     )
   })
 
   it('rejects token-only (link-sharing) members and anonymous callers', async () => {
-    CollaboratorsGetter.promises.getProjectAccess.resolves({
-      isUserTokenMember: sinon.stub().returns(true),
-    })
-    CollaboratorsGetter.promises.isUserInvitedMemberOfProject.resolves(false)
+    fakeProjectAccess.isUserTokenMember.returns(true)
+    fakeProjectAccess.isUserInvitedMember.returns(false)
 
     const tokenOnly = await GitBridgeAuthorization.resolveProjectAccess(
       userId,
@@ -103,9 +143,16 @@ describe('GitBridgeAuthorization', () => {
     assert.equal(anon.privilegeLevel, false)
   })
 
-  it('detects .git folder or file paths anywhere in the project tree', () => {
+  it('detects .git folder or file paths anywhere in the project tree (case-insensitive)', () => {
     sinon.stub(ProjectEntityHandler, 'getAllEntitiesFromProject').returns({
       folders: [{ path: '/' }, { path: '/.git' }],
+      docs: [],
+      files: [],
+    })
+    assert.equal(GitBridgeAuthorization.projectHasDotGit(fakeProject), true)
+
+    ProjectEntityHandler.getAllEntitiesFromProject.returns({
+      folders: [{ path: '/' }, { path: '/.GIT' }],
       docs: [],
       files: [],
     })

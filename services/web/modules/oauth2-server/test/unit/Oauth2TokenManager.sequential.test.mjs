@@ -293,6 +293,44 @@ describe('Oauth2TokenManager', () => {
     assert.equal(verified, null)
   })
 
+  it('throttles lastUsedAt writes within 60s and creates user_id compound index', async () => {
+    const created = await Oauth2TokenManager.createPersonalToken(userId)
+    if (OauthAccessToken.collection?.createIndex) {
+      assert.equal(
+        OauthAccessToken.collection.createIndex.calledWithMatch({
+          user_id: 1,
+          scope: 1,
+          type: 1,
+          createdAt: -1,
+        }),
+        true
+      )
+    }
+
+    await Oauth2TokenManager.verifyAccessToken(created.accessToken)
+    const writesAfterFirst = OauthAccessToken.updateOne.callCount
+    assert.equal(writesAfterFirst, 1)
+
+    // Simulate freshly updated lastUsedAt on stored token
+    tokenStore[0].lastUsedAt = new Date()
+    await Oauth2TokenManager.verifyAccessToken(created.accessToken)
+    assert.equal(OauthAccessToken.updateOne.callCount, 1)
+  })
+
+  it('recovers from E11000 startup race in ensureGitBridgeApplication', async () => {
+    const dupErr = Object.assign(new Error('duplicate key'), { code: 11000 })
+    OauthApplication.findOneAndUpdate.returns({
+      lean: sinon.stub().rejects(dupErr),
+    })
+    const existingApp = { _id: appId, id: GIT_BRIDGE_APP_ID }
+    sinon.stub(OauthApplication, 'findOne').returns({
+      lean: sinon.stub().resolves(existingApp),
+    })
+
+    const app = await Oauth2TokenManager.ensureGitBridgeApplication()
+    assert.deepEqual(app, existingApp)
+  })
+
   it('cleans up user tokens on user deletion hook', async () => {
     const otherUserId = new ObjectId()
     await Oauth2TokenManager.createPersonalToken(userId)

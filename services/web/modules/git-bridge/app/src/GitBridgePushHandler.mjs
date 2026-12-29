@@ -7,7 +7,7 @@ import FileWriter from '../../../../app/src/infrastructure/FileWriter.mjs'
 import SafePath from '../../../../app/src/Features/Project/SafePath.mjs'
 import ProjectEntityHandler from '../../../../app/src/Features/Project/ProjectEntityHandler.mjs'
 import EditorController from '../../../../app/src/Features/Editor/EditorController.mjs'
-import UpdateMerger from '../../../../app/src/Features/ThirdPartyDataStore/UpdateMerger.mjs'
+import FileTypeManager from '../../../../app/src/Features/Uploads/FileTypeManager.mjs'
 import HistoryManager from '../../../../app/src/Features/History/HistoryManager.mjs'
 import Errors, {
   FileTooLargeError,
@@ -16,11 +16,34 @@ import GitBridgeHistoryClient from './GitBridgeHistoryClient.mjs'
 
 export const GIT_BRIDGE_SOURCE = 'git-bridge'
 const PUSH_LOCK_NAMESPACE = 'git-bridge-push'
+const PUSH_LOCK_TTL_SECONDS = 300
 const DOT_GIT_SEGMENT_RE = /(^|\/)\.git(\/|$)/i
 const DEFAULT_MAX_ENTITIES = 2000
 const FILE_DOWNLOAD_TIMEOUT_MS = 60_000
+const FILE_DOWNLOAD_CONCURRENCY = 4
+const DEFAULT_MAX_CONCURRENT_PUSHES = 4
 const URL_SEGMENT_RE = /^[A-Za-z0-9._-]+$/
 const RAW_TRAVERSAL_RE = /(^|[/\\])\.\.([/\\]|$)|%2e%2e|\\/i
+
+let pushLockManagerInstance = null
+let activePushCount = 0
+const pushWaiters = []
+const activePushPromises = new Set()
+
+function getPushLockManager() {
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') {
+    return typeof LockManager.withTimeout === 'function'
+      ? LockManager.withTimeout(PUSH_LOCK_TTL_SECONDS)
+      : LockManager
+  }
+  if (!pushLockManagerInstance) {
+    pushLockManagerInstance =
+      typeof LockManager.withTimeout === 'function'
+        ? LockManager.withTimeout(PUSH_LOCK_TTL_SECONDS)
+        : LockManager
+  }
+  return pushLockManagerInstance
+}
 
 function normalizeRelativePath(rawName) {
   if (typeof rawName !== 'string') {
@@ -69,7 +92,10 @@ export function validateTrustedGitBridgeUrl(rawUrl, projectId, kind) {
     return { ok: false, reason: 'Invalid URL' }
   }
 
-  if (parsed.protocol !== trustedBase.protocol || parsed.origin !== trustedBase.origin) {
+  if (
+    parsed.protocol !== trustedBase.protocol ||
+    parsed.origin !== trustedBase.origin
+  ) {
     return {
       ok: false,
       reason: 'URL origin does not match configured git-bridge service',
@@ -267,71 +293,87 @@ export async function sendPostback(postbackUrl, payload) {
   }
 }
 
-async function cleanupTempFiles(tempFiles) {
-  await Promise.all(
-    tempFiles.map(async fsPath => {
-      try {
-        await fsPromises.unlink(fsPath)
-      } catch (err) {
-        if (err?.code !== 'ENOENT') {
-          logger.warn(
-            { err, fsPath },
-            'failed to unlink temporary git-bridge push file'
-          )
-        }
-      }
-    })
-  )
+async function unlinkTempFile(fsPath) {
+  try {
+    await fsPromises.unlink(fsPath)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      logger.warn(
+        { err, fsPath },
+        'failed to unlink temporary git-bridge push file'
+      )
+    }
+  }
+}
+
+async function cleanupTempFiles(tempFileSet) {
+  const paths = [...tempFileSet]
+  tempFileSet.clear()
+  await Promise.all(paths.map(unlinkTempFile))
 }
 
 async function downloadChangedFiles(projectId, files) {
-  const downloaded = []
-  const fileErrors = []
+  const filesToDownload = files.filter(f => Boolean(f.url))
+  const results = new Array(filesToDownload.length)
   const maxSizeBytes = Settings.maxUploadSize
+  let cursor = 0
 
-  for (const file of files) {
-    if (!file.url) {
-      continue
-    }
-    const urlCheck = validateTrustedGitBridgeUrl(file.url, projectId, 'file')
-    if (!urlCheck.ok) {
-      logger.warn(
-        { projectId, file: file.name, reason: urlCheck.reason },
-        'rejected untrusted file download URL in git-bridge push'
-      )
-      fileErrors.push({ file: file.name, state: 'error' })
-      continue
-    }
-    const relativePath = normalizeRelativePath(file.name)
-    try {
-      const stream = await fetchStream(file.url, {
-        redirect: 'error',
-        signal: AbortSignal.timeout(FILE_DOWNLOAD_TIMEOUT_MS),
-      })
-      const fsPath = await FileWriter.promises.writeStreamToDisk(
-        `git-bridge-${projectId}`,
-        stream,
-        { maxSizeBytes }
-      )
-      downloaded.push({
-        name: file.name,
-        relativePath,
-        leadingSlashPath: `/${relativePath}`,
-        fsPath,
-      })
-    } catch (err) {
-      if (err instanceof FileTooLargeError) {
-        fileErrors.push({ file: file.name, state: 'error' })
-      } else {
+  async function worker() {
+    while (cursor < filesToDownload.length) {
+      const index = cursor++
+      const file = filesToDownload[index]
+      const urlCheck = validateTrustedGitBridgeUrl(file.url, projectId, 'file')
+      if (!urlCheck.ok) {
         logger.warn(
-          { err, projectId, file: file.name },
-          'failed to download pushed file from git-bridge'
+          { projectId, file: file.name, reason: urlCheck.reason },
+          'rejected untrusted file download URL in git-bridge push'
         )
-        fileErrors.push({ file: file.name, state: 'error' })
+        results[index] = { error: { file: file.name, state: 'error' } }
+        continue
+      }
+      const relativePath = normalizeRelativePath(file.name)
+      try {
+        const stream = await fetchStream(file.url, {
+          redirect: 'error',
+          signal: AbortSignal.timeout(FILE_DOWNLOAD_TIMEOUT_MS),
+        })
+        const fsPath = await FileWriter.promises.writeStreamToDisk(
+          `git-bridge-${projectId}`,
+          stream,
+          { maxSizeBytes }
+        )
+        results[index] = {
+          downloaded: {
+            name: file.name,
+            relativePath,
+            leadingSlashPath: `/${relativePath}`,
+            fsPath,
+          },
+        }
+      } catch (err) {
+        if (!(err instanceof FileTooLargeError)) {
+          logger.warn(
+            { err, projectId, file: file.name },
+            'failed to download pushed file from git-bridge'
+          )
+        }
+        results[index] = { error: { file: file.name, state: 'error' } }
       }
     }
   }
 
+  const workerCount = Math.min(FILE_DOWNLOAD_CONCURRENCY, filesToDownload.length)
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+
+  const downloaded = []
+  const fileErrors = []
+  for (const res of results) {
+    if (res?.downloaded) {
+      downloaded.push(res.downloaded)
+    } else if (res?.error) {
+      fileErrors.push(res.error)
+    }
+  }
   return { downloaded, fileErrors }
 }
 
@@ -351,12 +393,66 @@ async function deleteEntityStrict(userId, projectId, entityPath) {
   }
 }
 
-async function applyProjectChanges(userId, projectId, files, downloaded) {
+async function upsertDownloadedEntity(
+  userId,
+  projectId,
+  leadingSlashPath,
+  fsPath,
+  existingFileType
+) {
+  const { binary, encoding } = await FileTypeManager.promises.getType(
+    leadingSlashPath,
+    fsPath,
+    existingFileType
+  )
+  const isBinary = binary || encoding !== 'utf-8'
+  const targetType =
+    existingFileType === 'file' ? 'file' : isBinary ? 'file' : 'doc'
+
+  if (targetType === 'file') {
+    await EditorController.promises.upsertFileWithPath(
+      projectId,
+      leadingSlashPath,
+      fsPath,
+      null,
+      GIT_BRIDGE_SOURCE,
+      userId
+    )
+    return 'file'
+  }
+
+  const content = await fsPromises.readFile(fsPath, 'utf8')
+  const docLines = (content ?? '').split(/\r\n|\n|\r/)
+  await EditorController.promises.upsertDocWithPath(
+    projectId,
+    leadingSlashPath,
+    docLines,
+    GIT_BRIDGE_SOURCE,
+    userId
+  )
+  return 'doc'
+}
+
+async function applyProjectChanges(
+  userId,
+  projectId,
+  files,
+  downloaded,
+  remainingTempPaths
+) {
   const {
     docs,
     files: existingFiles,
     folders: existingFolders,
   } = await ProjectEntityHandler.promises.getAllEntities(projectId)
+
+  const existingTypeByPath = new Map()
+  for (const doc of docs || []) {
+    existingTypeByPath.set(doc.path, 'doc')
+  }
+  for (const file of existingFiles || []) {
+    existingTypeByPath.set(file.path, 'file')
+  }
 
   const targetPathSet = new Set(
     files.map(f => `/${normalizeRelativePath(f.name)}`)
@@ -373,10 +469,7 @@ async function applyProjectChanges(userId, projectId, files, downloaded) {
     }
   }
 
-  const existingPaths = [
-    ...(docs || []).map(d => d.path),
-    ...(existingFiles || []).map(f => f.path),
-  ]
+  const existingPaths = [...existingTypeByPath.keys()]
 
   // 1. Delete removed docs and files first to avoid file/folder collisions and
   //    case-only folder rename data loss.
@@ -384,6 +477,7 @@ async function applyProjectChanges(userId, projectId, files, downloaded) {
   for (const existingPath of existingPaths) {
     if (!targetPathSet.has(existingPath)) {
       await deleteEntityStrict(userId, projectId, existingPath)
+      existingTypeByPath.delete(existingPath)
       for (const ancestor of getAncestorFolderPaths(existingPath)) {
         touchedAncestorFolders.add(ancestor)
       }
@@ -414,15 +508,21 @@ async function applyProjectChanges(userId, projectId, files, downloaded) {
     await deleteEntityStrict(userId, projectId, folderPath)
   }
 
-  // 3. Upsert changed/added files into clean folder hierarchy.
+  // 3. Upsert changed/added files directly using pre-fetched entity types (O(N)
+  //    instead of re-fetching full Project per file) and unlink each temp file
+  //    as soon as it is merged to minimize peak disk usage.
   for (const item of downloaded) {
-    await UpdateMerger.promises._mergeUpdate(
+    const existingType = existingTypeByPath.get(item.leadingSlashPath) ?? null
+    const finalType = await upsertDownloadedEntity(
       userId,
       projectId,
       item.leadingSlashPath,
       item.fsPath,
-      GIT_BRIDGE_SOURCE
+      existingType
     )
+    existingTypeByPath.set(item.leadingSlashPath, finalType)
+    remainingTempPaths.delete(item.fsPath)
+    await unlinkTempFile(item.fsPath)
   }
 }
 
@@ -446,66 +546,116 @@ export async function processPush({
     return
   }
 
+  const remainingTempPaths = new Set()
+  let postbackPayload
+
   try {
-    await LockManager.promises.runWithLock(
-      PUSH_LOCK_NAMESPACE,
-      projectId,
-      async () => {
-        // Re-check latest version under project lock (strict optimistic lock)
-        const currentInfo =
-          await GitBridgeHistoryClient.getLatestVersionInfo(projectId)
-        if (currentInfo.latestVerId !== latestVerId) {
-          await sendPostback(postbackUrl, {
-            code: 'outOfDate',
-            message: 'Out of Date',
-          })
-          return
+    // 1. Validate target file paths and limits outside the lock (pure CPU)
+    const validation = validatePushFiles(files)
+    if (!validation.ok) {
+      postbackPayload = {
+        code: validation.code,
+        errors: validation.errors,
+      }
+    } else {
+      // 2. Fast pre-check version before spending bandwidth downloading files
+      const preCheckInfo =
+        await GitBridgeHistoryClient.getLatestVersionInfo(projectId)
+      if (preCheckInfo.latestVerId !== latestVerId) {
+        postbackPayload = {
+          code: 'outOfDate',
+          message: 'Out of Date',
         }
-
-        // Validate all target file paths and project limits before mutating anything
-        const validation = validatePushFiles(files)
-        if (!validation.ok) {
-          await sendPostback(postbackUrl, {
-            code: validation.code,
-            errors: validation.errors,
-          })
-          return
-        }
-
+      } else {
+        // 3. Download changed files outside the lock with bounded concurrency
         const { downloaded, fileErrors } = await downloadChangedFiles(
           projectId,
           files
         )
-        const tempPaths = downloaded.map(d => d.fsPath)
+        for (const item of downloaded) {
+          remainingTempPaths.add(item.fsPath)
+        }
 
-        try {
-          if (fileErrors.length > 0) {
-            await sendPostback(postbackUrl, {
-              code: 'invalidFiles',
-              errors: fileErrors,
-            })
-            return
+        if (fileErrors.length > 0) {
+          postbackPayload = {
+            code: 'invalidFiles',
+            errors: fileErrors,
           }
+        } else {
+          // 4. Acquire extended-TTL project lock only for version re-check,
+          //    mutations, and history flush (postback runs after lock release).
+          const pushLock = getPushLockManager()
+          postbackPayload = await pushLock.promises.runWithLock(
+            PUSH_LOCK_NAMESPACE,
+            projectId,
+            async () => {
+              const currentInfo =
+                await GitBridgeHistoryClient.getLatestVersionInfo(projectId)
+              if (currentInfo.latestVerId !== latestVerId) {
+                return {
+                  code: 'outOfDate',
+                  message: 'Out of Date',
+                }
+              }
 
-          await applyProjectChanges(userId, projectId, files, downloaded)
+              await applyProjectChanges(
+                userId,
+                projectId,
+                files,
+                downloaded,
+                remainingTempPaths
+              )
 
-          await HistoryManager.promises.flushProject(projectId)
-          const updatedInfo =
-            await GitBridgeHistoryClient.getLatestVersionInfo(projectId)
+              await HistoryManager.promises.flushProject(projectId)
+              const updatedInfo =
+                await GitBridgeHistoryClient.getLatestVersionInfo(projectId)
 
-          await sendPostback(postbackUrl, {
-            code: 'upToDate',
-            latestVerId: updatedInfo.latestVerId,
-          })
-        } finally {
-          await cleanupTempFiles(tempPaths)
+              return {
+                code: 'upToDate',
+                latestVerId: updatedInfo.latestVerId,
+              }
+            }
+          )
         }
       }
-    )
+    }
   } catch (err) {
     logger.err({ err, projectId, userId }, 'error processing git-bridge push')
-    await sendPostback(postbackUrl, { code: 'error' })
+    postbackPayload = { code: 'error' }
+  } finally {
+    await cleanupTempFiles(remainingTempPaths)
   }
+
+  // Send exactly one postback after lock release and temp cleanup
+  if (postbackPayload) {
+    await sendPostback(postbackUrl, postbackPayload)
+  }
+}
+
+export async function enqueuePush(params) {
+  const maxConcurrent =
+    Settings.gitBridge?.maxConcurrentPushes || DEFAULT_MAX_CONCURRENT_PUSHES
+  if (activePushCount >= maxConcurrent) {
+    await new Promise(resolve => pushWaiters.push(resolve))
+  }
+  activePushCount++
+  const pushPromise = processPush(params).finally(() => {
+    activePushCount--
+    activePushPromises.delete(pushPromise)
+    const next = pushWaiters.shift()
+    if (next) {
+      next()
+    }
+  })
+  activePushPromises.add(pushPromise)
+  return pushPromise
+}
+
+export async function drainActivePushes() {
+  if (activePushPromises.size === 0) {
+    return
+  }
+  await Promise.allSettled([...activePushPromises])
 }
 
 export default {
@@ -514,4 +664,6 @@ export default {
   validatePushFiles,
   sendPostback,
   processPush,
+  enqueuePush,
+  drainActivePushes,
 }

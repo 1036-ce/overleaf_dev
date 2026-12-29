@@ -22,7 +22,18 @@ const Oauth2ServerModel = {
       return null
     }
 
-    const verified = await Oauth2TokenManager.verifyAccessToken(bearerToken)
+    let verified
+    try {
+      verified = await Oauth2TokenManager.verifyAccessToken(bearerToken)
+    } catch (err) {
+      if (err instanceof OAuth2Server.OAuthError) {
+        throw err
+      }
+      throw new OAuth2Server.ServerError(
+        err?.message || 'Internal OAuth2 verification error',
+        { code: 500 }
+      )
+    }
     if (!verified) {
       return null
     }

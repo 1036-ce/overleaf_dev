@@ -15,6 +15,15 @@ export const TOKEN_RANDOM_BYTES = 32
 export const GIT_BRIDGE_APP_ID = 'overleaf-git-bridge'
 export const GIT_BRIDGE_APP_NAME = 'Overleaf Git Bridge'
 export const DEFAULT_MAX_TOKENS_PER_USER = 10
+const LAST_USED_AT_THROTTLE_MS = 60_000
+
+let indexesEnsured = false
+let cachedGitBridgeApp = null
+
+export function resetCaches() {
+  indexesEnsured = false
+  cachedGitBridgeApp = null
+}
 
 export class TokenLimitExceededError extends Error {
   constructor(maxTokens) {
@@ -127,7 +136,14 @@ function validateStartupConfig() {
   getEncryptor()
 }
 
+function isTestEnv() {
+  return process.env.NODE_ENV === 'test' || process.env.VITEST === 'true'
+}
+
 async function ensureIndexes() {
+  if (indexesEnsured && !isTestEnv()) {
+    return
+  }
   try {
     if (typeof OauthApplication.collection?.createIndex === 'function') {
       await OauthApplication.collection.createIndex(
@@ -140,7 +156,12 @@ async function ensureIndexes() {
         { accessTokenPartial: 1 },
         { sparse: true, name: 'accessTokenPartial_1' }
       )
+      await OauthAccessToken.collection.createIndex(
+        { user_id: 1, scope: 1, type: 1, createdAt: -1 },
+        { name: 'user_id_1_scope_1_type_1_createdAt_-1' }
+      )
     }
+    indexesEnsured = true
   } catch (err) {
     logger.warn(
       { err },
@@ -150,20 +171,33 @@ async function ensureIndexes() {
 }
 
 async function ensureGitBridgeApplication() {
+  if (cachedGitBridgeApp && !isTestEnv()) {
+    return cachedGitBridgeApp
+  }
   await ensureIndexes()
-  const app = await OauthApplication.findOneAndUpdate(
-    { id: GIT_BRIDGE_APP_ID },
-    {
-      $setOnInsert: {
-        id: GIT_BRIDGE_APP_ID,
-        name: GIT_BRIDGE_APP_NAME,
-        grants: ['password'],
-        redirectUris: [],
-        scopes: [GIT_BRIDGE_SCOPE],
+  let app
+  try {
+    app = await OauthApplication.findOneAndUpdate(
+      { id: GIT_BRIDGE_APP_ID },
+      {
+        $setOnInsert: {
+          id: GIT_BRIDGE_APP_ID,
+          name: GIT_BRIDGE_APP_NAME,
+          grants: ['password'],
+          redirectUris: [],
+          scopes: [GIT_BRIDGE_SCOPE],
+        },
       },
-    },
-    { upsert: true, new: true }
-  ).lean()
+      { upsert: true, new: true }
+    ).lean()
+  } catch (err) {
+    if (err?.code === 11000) {
+      app = await OauthApplication.findOne({ id: GIT_BRIDGE_APP_ID }).lean()
+    } else {
+      throw err
+    }
+  }
+  cachedGitBridgeApp = app
   return app
 }
 
@@ -303,21 +337,31 @@ async function verifyAccessToken(rawToken) {
     return { expired: true, tokenDoc: matchedDoc, user: null }
   }
 
-  const user = await User.findById(matchedDoc.user_id).lean()
+  const user = await User.findById(matchedDoc.user_id, {
+    _id: 1,
+    email: 1,
+    isAdmin: 1,
+    suspended: 1,
+  }).lean()
   if (!user || user.suspended) {
     return null
   }
 
-  try {
-    await OauthAccessToken.updateOne(
-      { _id: matchedDoc._id },
-      { $set: { lastUsedAt: now } }
-    )
-  } catch (err) {
-    logger.warn(
-      { err, tokenId: matchedDoc._id?.toString() },
-      'failed to update oauth access token lastUsedAt'
-    )
+  const lastUsedMs = matchedDoc.lastUsedAt
+    ? new Date(matchedDoc.lastUsedAt).getTime()
+    : 0
+  if (!lastUsedMs || now.getTime() - lastUsedMs >= LAST_USED_AT_THROTTLE_MS) {
+    Promise.resolve(
+      OauthAccessToken.updateOne(
+        { _id: matchedDoc._id },
+        { $set: { lastUsedAt: now } }
+      )
+    ).catch(err => {
+      logger.warn(
+        { err, tokenId: matchedDoc._id?.toString() },
+        'failed to update oauth access token lastUsedAt'
+      )
+    })
   }
 
   return { expired: false, tokenDoc: matchedDoc, user }
@@ -351,4 +395,5 @@ export default {
   revokePersonalToken,
   verifyAccessToken,
   cleanupUserTokens,
+  resetCaches,
 }

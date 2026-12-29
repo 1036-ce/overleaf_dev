@@ -175,6 +175,27 @@ describe('Oauth2ServerModel & AuthenticationController.requireOauth integration'
     assert.equal(res.jsonBody.error_code, 'insufficient_scope')
   })
 
+  it('wraps unexpected config/DB errors into HTTP 500 ServerError instead of crashing Express status()', async () => {
+    const configErr = Object.assign(new Error('missing secret'), {
+      code: 'oauth_token_config_error',
+    })
+    sinon.stub(Oauth2TokenManager, 'verifyAccessToken').rejects(configErr)
+
+    const middleware = AuthenticationController.requireOauth(GIT_BRIDGE_SCOPE)
+    const { req, res } = makeReqRes('Bearer olp_triggerconfigerr')
+
+    await new Promise(resolve => {
+      res.json.callsFake(body => {
+        res.jsonBody = body
+        resolve()
+        return res
+      })
+      middleware(req, res, () => resolve())
+    })
+
+    assert.equal(res.statusCode, 500, JSON.stringify(res.jsonBody))
+  })
+
   it('exposes server, Request, and Response on Oauth2Server default export', () => {
     assert.equal(typeof Oauth2Server.server.authenticate, 'function')
     assert.equal(typeof Oauth2Server.Request, 'function')

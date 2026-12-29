@@ -6,6 +6,7 @@ import sinon from 'sinon'
 import Settings from '@overleaf/settings'
 import { ObjectId } from '../../../../app/src/infrastructure/mongodb.mjs'
 import PrivilegeLevels from '../../../../app/src/Features/Authorization/PrivilegeLevels.mjs'
+import ProjectGetter from '../../../../app/src/Features/Project/ProjectGetter.mjs'
 import HistoryManager from '../../../../app/src/Features/History/HistoryManager.mjs'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import GitBridgeAuthorization from '../../app/src/GitBridgeAuthorization.mjs'
@@ -226,15 +227,18 @@ describe('GitBridgeController (read sync)', () => {
     assert.equal(resSnap.jsonBody.atts.length, 1)
   })
 
-  it('streams binary blobs with valid signed token and rejects invalid/missing blobs', async () => {
+  it('streams binary blobs with valid signed token, disables nginx buffering, and returns 404 for deleted projects or missing blobs', async () => {
     const validToken = GitBridgeBlobSigner.signBlobToken(projectId, blobHash)
     const payload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a])
-    sinon.stub(HistoryManager.promises, 'requestBlobWithProjectId').resolves({
+    sinon
+      .stub(ProjectGetter.promises, 'getProjectWithoutLock')
+      .resolves({ _id: projectId, overleaf: { history: { id: 42 } } })
+    sinon.stub(HistoryManager.promises, 'requestBlob').resolves({
       stream: Readable.from([payload]),
       contentLength: payload.length,
     })
 
-    // Valid token streams bytes
+    // Valid token streams bytes with X-Accel-Buffering: no
     const resOk = makeRes()
     await new Promise((resolve, reject) => {
       resOk.on('finish', resolve)
@@ -246,6 +250,7 @@ describe('GitBridgeController (read sync)', () => {
     })
     assert.equal(resOk.statusCode, 200)
     assert.equal(resOk.headers['content-length'], String(payload.length))
+    assert.equal(resOk.headers['x-accel-buffering'], 'no')
     assert.deepEqual(resOk.getBodyBuffer(), payload)
 
     // Bad token returns 401
@@ -264,10 +269,29 @@ describe('GitBridgeController (read sync)', () => {
     })
     assert.equal(res401.statusCode, 401)
 
+    // Deleted project returns 404 (not 500 TypeError)
+    ProjectGetter.promises.getProjectWithoutLock.resolves(null)
+    const resDeleted = makeRes()
+    await new Promise((resolve, reject) => {
+      resDeleted.json.callsFake(body => {
+        resDeleted.jsonBody = body
+        resolve()
+        return resDeleted
+      })
+      GitBridgeController.getBlob(
+        { params: { projectId, hash: blobHash }, query: { token: validToken } },
+        resDeleted,
+        reject
+      )
+    })
+    assert.equal(resDeleted.statusCode, 404)
+
     // Missing blob returns 404
-    HistoryManager.promises.requestBlobWithProjectId.rejects(
-      new Errors.NotFoundError()
-    )
+    ProjectGetter.promises.getProjectWithoutLock.resolves({
+      _id: projectId,
+      overleaf: { history: { id: 42 } },
+    })
+    HistoryManager.promises.requestBlob.rejects(new Errors.NotFoundError())
     const res404 = makeRes()
     await new Promise((resolve, reject) => {
       res404.json.callsFake(body => {
