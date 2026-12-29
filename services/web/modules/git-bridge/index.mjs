@@ -1,4 +1,5 @@
 import GitBridgeRouter from './app/src/GitBridgeRouter.mjs'
+import GitBridgeDeletionHandler from './app/src/GitBridgeDeletionHandler.mjs'
 
 /** @import { WebModule } from "../../types/web-module" */
 
@@ -6,6 +7,11 @@ import GitBridgeRouter from './app/src/GitBridgeRouter.mjs'
 const GitBridgeModule = {
   dependencies: ['oauth2-server'],
   router: GitBridgeRouter,
+  hooks: {
+    promises: {
+      projectExpired: GitBridgeDeletionHandler.deleteProjectFromGitBridge,
+    },
+  },
 }
 
 export default GitBridgeModule
