@@ -20,7 +20,7 @@ FROM eclipse-temurin:21-jre-noble
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates && \
+    apt-get install -y --no-install-recommends curl ca-certificates git && \
     groupadd --system gitbridge && \
     useradd --system --gid gitbridge --home-dir /var/lib/git-bridge --no-create-home gitbridge && \
     mkdir -p /conf /var/lib/git-bridge && \

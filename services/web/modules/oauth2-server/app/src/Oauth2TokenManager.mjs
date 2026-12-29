@@ -304,7 +304,7 @@ async function verifyAccessToken(rawToken) {
   }
 
   const user = await User.findById(matchedDoc.user_id).lean()
-  if (!user) {
+  if (!user || user.suspended) {
     return null
   }
 

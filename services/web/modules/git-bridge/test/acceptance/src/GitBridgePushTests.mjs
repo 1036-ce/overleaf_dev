@@ -8,7 +8,6 @@ import ProjectRootDocManager from '../../../../../app/src/Features/Project/Proje
 import ProjectEntityHandler from '../../../../../app/src/Features/Project/ProjectEntityHandler.mjs'
 import MockDocstoreApiClass from '../../../../../test/acceptance/src/mocks/MockDocstoreApi.mjs'
 import MockDocUpdaterApiClass from '../../../../../test/acceptance/src/mocks/MockDocUpdaterApi.mjs'
-import MockGitBridgeApiClass from '../../../../../test/acceptance/src/mocks/MockGitBridgeApi.mjs'
 import MockProjectHistoryApiClass from '../../../../../test/acceptance/src/mocks/MockProjectHistoryApi.mjs'
 import MockV1HistoryApiClass from '../../../../../test/acceptance/src/mocks/MockV1HistoryApi.mjs'
 import Oauth2TokenManager from '../../../../oauth2-server/app/src/Oauth2TokenManager.mjs'
@@ -29,6 +28,7 @@ async function insertProjectWithDocs({
   rwIds = [],
   roIds = [],
   historyId = 3001,
+  rootFolder = null,
 }) {
   const projectId = new ObjectId()
   const mainDocId = new ObjectId()
@@ -45,7 +45,7 @@ async function insertProjectWithDocs({
     overleaf: {
       history: { id: historyId },
     },
-    rootFolder: [
+    rootFolder: rootFolder || [
       {
         _id: new ObjectId(),
         name: 'rootFolder',
@@ -68,51 +68,81 @@ async function insertProjectWithDocs({
 describe('Git Bridge Push Sync API', function () {
   let MockDocstoreApi
   let MockDocUpdaterApi
-  let MockGitBridgeApi
   let MockProjectHistoryApi
   let MockV1HistoryApi
-  let fileServer
-  let fileServerPort
+  let gitBridgeServer
+  let gitBridgeBaseUrl
   let servedFiles
+  let pendingPostbacks
   let setRootDocStub
   let savedMaxUploadSize
+  let savedGitBridgeUrl
+
+  function registerPostback(projectId, key) {
+    const mapKey = `${projectId}:${key}`
+    return new Promise(resolve => {
+      pendingPostbacks.set(mapKey, resolve)
+    })
+  }
 
   before(async function () {
     MockDocstoreApi = MockDocstoreApiClass.instance()
     MockDocUpdaterApi = MockDocUpdaterApiClass.instance()
-    MockGitBridgeApi = MockGitBridgeApiClass.instance()
     MockProjectHistoryApi = MockProjectHistoryApiClass.instance()
     MockV1HistoryApi = MockV1HistoryApiClass.instance()
 
     servedFiles = new Map()
-    fileServer = http.createServer((req, res) => {
-      const key = req.url.split('?')[0]
-      if (!servedFiles.has(key)) {
-        res.writeHead(404)
-        res.end('not found')
+    pendingPostbacks = new Map()
+    gitBridgeServer = http.createServer((req, res) => {
+      const parsed = new URL(req.url, 'http://127.0.0.1')
+      const pbMatch = parsed.pathname.match(/^\/api\/([^/]+)\/([^/]+)\/postback$/)
+      if (req.method === 'POST' && pbMatch) {
+        let body = ''
+        req.on('data', chunk => (body += chunk))
+        req.on('end', () => {
+          const resolve = pendingPostbacks.get(`${pbMatch[1]}:${pbMatch[2]}`)
+          if (resolve) {
+            pendingPostbacks.delete(`${pbMatch[1]}:${pbMatch[2]}`)
+            resolve(JSON.parse(body))
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ code: 'success' }))
+        })
         return
       }
-      const buf = servedFiles.get(key)
-      res.writeHead(200, { 'Content-Length': buf.length })
-      res.end(buf)
+      if (req.method === 'GET' && servedFiles.has(parsed.pathname)) {
+        const buf = servedFiles.get(parsed.pathname)
+        res.writeHead(200, { 'Content-Length': buf.length })
+        res.end(buf)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
     })
-    await new Promise(resolve => fileServer.listen(0, '127.0.0.1', resolve))
-    fileServerPort = fileServer.address().port
+    await new Promise(resolve => gitBridgeServer.listen(0, '127.0.0.1', resolve))
+    const { port } = gitBridgeServer.address()
+    gitBridgeBaseUrl = `http://127.0.0.1:${port}`
+    savedGitBridgeUrl = Settings.apis?.gitBridge?.url
+    Settings.apis = Settings.apis || {}
+    Settings.apis.gitBridge = { url: gitBridgeBaseUrl }
   })
 
   after(async function () {
-    if (fileServer) {
-      await new Promise(resolve => fileServer.close(resolve))
+    if (Settings.apis?.gitBridge) {
+      Settings.apis.gitBridge.url = savedGitBridgeUrl
+    }
+    if (gitBridgeServer) {
+      await new Promise(resolve => gitBridgeServer.close(resolve))
     }
   })
 
   beforeEach(async function () {
     MockDocstoreApi.reset()
     MockDocUpdaterApi.reset()
-    MockGitBridgeApi.reset()
     MockProjectHistoryApi.reset()
     MockV1HistoryApi.reset()
     servedFiles.clear()
+    pendingPostbacks.clear()
     savedMaxUploadSize = Settings.maxUploadSize
     setRootDocStub = sinon.stub(
       ProjectRootDocManager,
@@ -147,12 +177,55 @@ describe('Git Bridge Push Sync API', function () {
           body: JSON.stringify({
             latestVerId: 1,
             files: [{ name: 'main.tex' }],
-            postbackUrl: 'http://127.0.0.1:28000/postback/ro-denied',
+            postbackUrl: `${gitBridgeBaseUrl}/api/${projectId}/ro-denied/postback`,
           }),
         }
       )
       expect(res.status).to.equal(403)
     }
+  })
+
+  it('rejects untrusted postbackUrl and files[].url with 400 (SSRF protection)', async function () {
+    const owner = await createUserWithGitToken()
+    const { projectId } = await insertProjectWithDocs({
+      ownerId: owner.user._id,
+    })
+
+    const badPostback = await fetch(
+      UserHelper.url(`/api/v0/docs/${projectId}/snapshots`),
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${owner.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          latestVerId: 1,
+          files: [{ name: 'main.tex' }],
+          postbackUrl: 'http://127.0.0.1:3054/internal/hook',
+        }),
+      }
+    )
+    expect(badPostback.status).to.equal(400)
+
+    const badFileUrl = await fetch(
+      UserHelper.url(`/api/v0/docs/${projectId}/snapshots`),
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${owner.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          latestVerId: 1,
+          files: [
+            { name: 'leak.txt', url: 'http://169.254.169.254/latest/meta-data' },
+          ],
+          postbackUrl: `${gitBridgeBaseUrl}/api/${projectId}/ssrf/postback`,
+        }),
+      }
+    )
+    expect(badFileUrl.status).to.equal(400)
   })
 
   it('immediately returns outOfDate when latestVerId lags behind current version', async function () {
@@ -180,7 +253,7 @@ describe('Git Bridge Push Sync API', function () {
         body: JSON.stringify({
           latestVerId: 12,
           files: [{ name: 'main.tex' }],
-          postbackUrl: 'http://127.0.0.1:28000/postback/stale',
+          postbackUrl: `${gitBridgeBaseUrl}/api/${projectId}/stale/postback`,
         }),
       }
     )
@@ -208,11 +281,11 @@ describe('Git Bridge Push Sync API', function () {
     const pngBytes = Buffer.from([
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
     ])
-    servedFiles.set('/main.tex', updatedMain)
-    servedFiles.set('/intro.tex', newSec)
-    servedFiles.set('/logo.png', pngBytes)
+    servedFiles.set(`/api/${projectId}/main-uuid`, updatedMain)
+    servedFiles.set(`/api/${projectId}/intro-uuid`, newSec)
+    servedFiles.set(`/api/${projectId}/logo-uuid`, pngBytes)
 
-    const postbackPromise = MockGitBridgeApi.registerPostback('push-ok')
+    const postbackPromise = registerPostback(projectId, 'push-ok')
 
     const res = await fetch(
       UserHelper.url(`/api/v0/docs/${projectId}/snapshots`),
@@ -227,18 +300,18 @@ describe('Git Bridge Push Sync API', function () {
           files: [
             {
               name: 'main.tex',
-              url: `http://127.0.0.1:${fileServerPort}/main.tex?key=k1`,
+              url: `${gitBridgeBaseUrl}/api/${projectId}/main-uuid?key=push-ok`,
             },
             {
               name: 'sections/intro.tex',
-              url: `http://127.0.0.1:${fileServerPort}/intro.tex?key=k1`,
+              url: `${gitBridgeBaseUrl}/api/${projectId}/intro-uuid?key=push-ok`,
             },
             {
               name: 'figs/logo.png',
-              url: `http://127.0.0.1:${fileServerPort}/logo.png?key=k1`,
+              url: `${gitBridgeBaseUrl}/api/${projectId}/logo-uuid?key=push-ok`,
             },
           ],
-          postbackUrl: 'http://127.0.0.1:28000/postback/push-ok',
+          postbackUrl: `${gitBridgeBaseUrl}/api/${projectId}/push-ok/postback`,
         }),
       }
     )
@@ -273,6 +346,103 @@ describe('Git Bridge Push Sync API', function () {
     ])
   })
 
+  it('handles case-only folder rename and file/folder replacements without data loss', async function () {
+    const owner = await createUserWithGitToken()
+    const srcDocId = new ObjectId()
+    const fooDocId = new ObjectId()
+    const dirDocId = new ObjectId()
+    const { projectId } = await insertProjectWithDocs({
+      ownerId: owner.user._id,
+      rootFolder: [
+        {
+          _id: new ObjectId(),
+          name: 'rootFolder',
+          docs: [{ _id: fooDocId, name: 'foo' }],
+          fileRefs: [],
+          folders: [
+            {
+              _id: new ObjectId(),
+              name: 'src',
+              docs: [{ _id: srcDocId, name: 'a.tex' }],
+              fileRefs: [],
+              folders: [],
+            },
+            {
+              _id: new ObjectId(),
+              name: 'bar',
+              docs: [{ _id: dirDocId, name: 'inner.tex' }],
+              fileRefs: [],
+              folders: [],
+            },
+          ],
+        },
+      ],
+    })
+
+    MockDocstoreApi.docs[projectId] = {
+      [srcDocId.toString()]: { lines: ['src content'], rev: 1 },
+      [fooDocId.toString()]: { lines: ['foo file'], rev: 1 },
+      [dirDocId.toString()]: { lines: ['bar inner'], rev: 1 },
+    }
+    MockProjectHistoryApi.setProjectVersionInfo(projectId, {
+      version: 3,
+      timestamp: '2026-06-01T10:00:00.000Z',
+      v2Authors: [owner.user._id.toString()],
+    })
+
+    servedFiles.set(`/api/${projectId}/src-renamed`, Buffer.from('renamed src'))
+    servedFiles.set(`/api/${projectId}/foo-child`, Buffer.from('inside foo dir'))
+    servedFiles.set(`/api/${projectId}/bar-file`, Buffer.from('bar is now file'))
+
+    const postbackPromise = registerPostback(projectId, 'rename-swap')
+
+    const res = await fetch(
+      UserHelper.url(`/api/v0/docs/${projectId}/snapshots`),
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${owner.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          latestVerId: 3,
+          files: [
+            {
+              name: 'Src/a.tex',
+              url: `${gitBridgeBaseUrl}/api/${projectId}/src-renamed?key=rename-swap`,
+            },
+            {
+              name: 'foo/child.tex',
+              url: `${gitBridgeBaseUrl}/api/${projectId}/foo-child?key=rename-swap`,
+            },
+            {
+              name: 'bar',
+              url: `${gitBridgeBaseUrl}/api/${projectId}/bar-file?key=rename-swap`,
+            },
+          ],
+          postbackUrl: `${gitBridgeBaseUrl}/api/${projectId}/rename-swap/postback`,
+        }),
+      }
+    )
+
+    expect(res.status).to.equal(202)
+    const postback = await postbackPromise
+    expect(postback).to.deep.equal({ code: 'upToDate', latestVerId: 3 })
+
+    const { docs, files, folders } =
+      await ProjectEntityHandler.promises.getAllEntities(projectId)
+    expect(docs.map(d => d.path).sort()).to.deep.equal([
+      '/Src/a.tex',
+      '/foo/child.tex',
+    ])
+    expect(files.map(f => f.path).sort()).to.deep.equal(['/bar'])
+    expect(folders.map(f => f.path).sort()).to.deep.equal([
+      '/',
+      '/Src',
+      '/foo',
+    ])
+  })
+
   it('delivers invalidFiles postback for disallowed/unclean paths and oversized files without mutating the project', async function () {
     const owner = await createUserWithGitToken()
     const { projectId } = await insertProjectWithDocs({
@@ -285,7 +455,7 @@ describe('Git Bridge Push Sync API', function () {
     })
 
     // 1. Disallowed & unclean filenames
-    const badNamesPostback = MockGitBridgeApi.registerPostback('bad-names')
+    const badNamesPostback = registerPostback(projectId, 'bad-names')
     const res1 = await fetch(
       UserHelper.url(`/api/v0/docs/${projectId}/snapshots`),
       {
@@ -301,7 +471,7 @@ describe('Git Bridge Push Sync API', function () {
             { name: 'bad*name.tex' },
             { name: '.git/config' },
           ],
-          postbackUrl: 'http://127.0.0.1:28000/postback/bad-names',
+          postbackUrl: `${gitBridgeBaseUrl}/api/${projectId}/bad-names/postback`,
         }),
       }
     )
@@ -321,8 +491,8 @@ describe('Git Bridge Push Sync API', function () {
 
     // 2. Oversized file download
     Settings.maxUploadSize = 16
-    servedFiles.set('/huge.bin', Buffer.alloc(64, 0x41))
-    const oversizedPostback = MockGitBridgeApi.registerPostback('oversized')
+    servedFiles.set(`/api/${projectId}/huge-uuid`, Buffer.alloc(64, 0x41))
+    const oversizedPostback = registerPostback(projectId, 'oversized')
     const res2 = await fetch(
       UserHelper.url(`/api/v0/docs/${projectId}/snapshots`),
       {
@@ -337,10 +507,10 @@ describe('Git Bridge Push Sync API', function () {
             { name: 'main.tex' },
             {
               name: 'huge.bin',
-              url: `http://127.0.0.1:${fileServerPort}/huge.bin?key=k2`,
+              url: `${gitBridgeBaseUrl}/api/${projectId}/huge-uuid?key=oversized`,
             },
           ],
-          postbackUrl: 'http://127.0.0.1:28000/postback/oversized',
+          postbackUrl: `${gitBridgeBaseUrl}/api/${projectId}/oversized/postback`,
         }),
       }
     )

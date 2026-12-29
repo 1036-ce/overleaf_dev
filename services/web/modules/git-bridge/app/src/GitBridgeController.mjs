@@ -231,6 +231,34 @@ async function pushSnapshot(req, res) {
     return
   }
 
+  const postbackCheck = GitBridgePushHandler.validateTrustedGitBridgeUrl(
+    postbackUrl,
+    projectId,
+    'postback'
+  )
+  if (!postbackCheck.ok) {
+    return res.status(400).json({
+      error: 'invalid_postback_url',
+      message: postbackCheck.reason,
+    })
+  }
+
+  for (const file of files) {
+    if (file.url !== undefined) {
+      const fileUrlCheck = GitBridgePushHandler.validateTrustedGitBridgeUrl(
+        file.url,
+        projectId,
+        'file'
+      )
+      if (!fileUrlCheck.ok) {
+        return res.status(400).json({
+          error: 'invalid_file_url',
+          message: fileUrlCheck.reason,
+        })
+      }
+    }
+  }
+
   let currentInfo
   try {
     currentInfo = await GitBridgeHistoryClient.getLatestVersionInfo(projectId)

@@ -42,24 +42,31 @@ if [ -f "${nginx_template_file}" ]; then
   if [ "${ENABLE_GIT_BRIDGE:-false}" = "true" ]; then
     git_bridge_url="${OVERLEAF_GIT_BRIDGE_URL:-http://git-bridge:8000}"
     git_bridge_url="${git_bridge_url%/}"
+    if ! printf '%s\n' "${git_bridge_url}" | grep -Eq '^https?://[A-Za-z0-9._:-]+$'; then
+      echo "Nginx: invalid OVERLEAF_GIT_BRIDGE_URL: ${git_bridge_url}" >&2
+      exit 1
+    fi
     echo "Nginx: enabling /git/ proxy to ${git_bridge_url}"
     cat > "${git_bridge_conf}" <<EOF
 location ^~ /git/ {
-	resolver 127.0.0.11 ipv6=off valid=30s;
-	set \$git_bridge_upstream "${git_bridge_url}";
-	rewrite ^/git/(.*)\$ /\$1 break;
-	proxy_pass \$git_bridge_upstream;
-	proxy_http_version 1.1;
-	proxy_set_header Host \$http_host;
-	proxy_set_header X-Forwarded-Host \$http_host;
-	proxy_set_header X-Forwarded-Proto \$scheme;
-	proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-	proxy_set_header X-Real-IP \$remote_addr;
-	proxy_request_buffering off;
-	proxy_buffering off;
-	client_max_body_size 500m;
-	proxy_read_timeout 10m;
-	proxy_send_timeout 10m;
+	location ~* "^/git/[0-9a-f]{24}(?:\.git)?(?:/.*)?\$" {
+		resolver 127.0.0.11 ipv6=off valid=30s;
+		set \$git_bridge_upstream "${git_bridge_url}";
+		rewrite ^/git/(.*)\$ /\$1 break;
+		proxy_pass \$git_bridge_upstream;
+		proxy_http_version 1.1;
+		proxy_set_header Host \$http_host;
+		proxy_set_header X-Forwarded-Host \$http_host;
+		proxy_set_header X-Forwarded-Proto \$scheme;
+		proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+		proxy_set_header X-Real-IP \$remote_addr;
+		proxy_request_buffering off;
+		proxy_buffering off;
+		client_max_body_size 500m;
+		proxy_read_timeout 10m;
+		proxy_send_timeout 10m;
+	}
+	return 404;
 }
 EOF
   else

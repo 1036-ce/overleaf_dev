@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
 import fsPromises from 'node:fs/promises'
 import { afterEach, beforeEach, describe, it } from 'vitest'
 import sinon from 'sinon'
@@ -7,61 +8,186 @@ import { ObjectId } from '../../../../app/src/infrastructure/mongodb.mjs'
 import LockManager from '../../../../app/src/infrastructure/LockManager.mjs'
 import FileWriter from '../../../../app/src/infrastructure/FileWriter.mjs'
 import ProjectEntityHandler from '../../../../app/src/Features/Project/ProjectEntityHandler.mjs'
+import EditorController from '../../../../app/src/Features/Editor/EditorController.mjs'
 import UpdateMerger from '../../../../app/src/Features/ThirdPartyDataStore/UpdateMerger.mjs'
 import HistoryManager from '../../../../app/src/Features/History/HistoryManager.mjs'
 import PrivilegeLevels from '../../../../app/src/Features/Authorization/PrivilegeLevels.mjs'
-import { FileTooLargeError } from '../../../../app/src/Features/Errors/Errors.js'
+import Errors, {
+  FileTooLargeError,
+} from '../../../../app/src/Features/Errors/Errors.js'
 import GitBridgeAuthorization from '../../app/src/GitBridgeAuthorization.mjs'
 import GitBridgeHistoryClient from '../../app/src/GitBridgeHistoryClient.mjs'
 import GitBridgePushHandler, {
   GIT_BRIDGE_SOURCE,
   validatePushFiles,
+  validateTrustedGitBridgeUrl,
 } from '../../app/src/GitBridgePushHandler.mjs'
 import GitBridgeController from '../../app/src/GitBridgeController.mjs'
+
+async function startMockGitBridgeServer({
+  files = {},
+  redirects = {},
+} = {}) {
+  const postbacks = []
+  const server = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1')
+    if (req.method === 'POST' && parsed.pathname.endsWith('/postback')) {
+      let data = ''
+      req.on('data', chunk => (data += chunk))
+      req.on('end', () => {
+        postbacks.push(JSON.parse(data))
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ code: 'success' }))
+      })
+      return
+    }
+    if (req.method === 'GET' && redirects[parsed.pathname]) {
+      res.writeHead(302, { Location: redirects[parsed.pathname] })
+      res.end()
+      return
+    }
+    if (req.method === 'GET' && files[parsed.pathname] !== undefined) {
+      const buf = Buffer.from(files[parsed.pathname])
+      res.writeHead(200, { 'Content-Length': buf.length })
+      res.end(buf)
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    postbacks,
+    close: () => new Promise(resolve => server.close(resolve)),
+  }
+}
 
 describe('GitBridgePushHandler & pushSnapshot', () => {
   const projectId = new ObjectId().toString()
   const userId = new ObjectId().toString()
-  const postbackUrl = 'http://git-bridge:8000/api/proj/key/postback'
   let savedEnableGitBridge
   let savedMaxEntities
-  let postbacks
+  let savedGitBridgeUrl
 
   beforeEach(() => {
     savedEnableGitBridge = Settings.enableGitBridge
     savedMaxEntities = Settings.maxEntitiesPerProject
+    savedGitBridgeUrl = Settings.apis?.gitBridge?.url
     Settings.enableGitBridge = true
     Settings.maxEntitiesPerProject = 2000
-    postbacks = []
+    Settings.apis = Settings.apis || {}
+    Settings.apis.gitBridge = { url: 'http://git-bridge:8000' }
 
     sinon
       .stub(LockManager.promises, 'runWithLock')
       .callsFake(async (_ns, _id, fn) => await fn())
     sinon.stub(fsPromises, 'unlink').resolves()
-    sinon.stub(globalThis, 'fetch')
   })
 
   afterEach(() => {
     Settings.enableGitBridge = savedEnableGitBridge
     Settings.maxEntitiesPerProject = savedMaxEntities
+    if (Settings.apis?.gitBridge) {
+      Settings.apis.gitBridge.url = savedGitBridgeUrl
+    }
     sinon.restore()
   })
 
+  describe('validateTrustedGitBridgeUrl', () => {
+    it('accepts exact git-bridge postback and file URLs and rejects SSRF attempts', () => {
+      assert.equal(
+        validateTrustedGitBridgeUrl(
+          `http://git-bridge:8000/api/${projectId}/abc-123/postback`,
+          projectId,
+          'postback'
+        ).ok,
+        true
+      )
+      assert.equal(
+        validateTrustedGitBridgeUrl(
+          `http://git-bridge:8000/api/${projectId}/file-uuid-1?key=abc-123`,
+          projectId,
+          'file'
+        ).ok,
+        true
+      )
+
+      // Untrusted host / loopback / metadata
+      assert.equal(
+        validateTrustedGitBridgeUrl(
+          `http://127.0.0.1:3054/api/${projectId}/abc/postback`,
+          projectId,
+          'postback'
+        ).ok,
+        false
+      )
+      assert.equal(
+        validateTrustedGitBridgeUrl(
+          `http://169.254.169.254/latest/meta-data`,
+          projectId,
+          'file'
+        ).ok,
+        false
+      )
+      // Wrong projectId
+      const otherProjectId = new ObjectId().toString()
+      assert.equal(
+        validateTrustedGitBridgeUrl(
+          `http://git-bridge:8000/api/${otherProjectId}/abc/postback`,
+          projectId,
+          'postback'
+        ).ok,
+        false
+      )
+      // Embedded credentials
+      assert.equal(
+        validateTrustedGitBridgeUrl(
+          `http://user:pass@git-bridge:8000/api/${projectId}/abc/postback`,
+          projectId,
+          'postback'
+        ).ok,
+        false
+      )
+      // Traversal
+      assert.equal(
+        validateTrustedGitBridgeUrl(
+          `http://git-bridge:8000/api/${projectId}/../projects/${otherProjectId}?key=k`,
+          projectId,
+          'file'
+        ).ok,
+        false
+      )
+      // Missing key query param on file URL
+      assert.equal(
+        validateTrustedGitBridgeUrl(
+          `http://git-bridge:8000/api/${projectId}/file-uuid-1`,
+          projectId,
+          'file'
+        ).ok,
+        false
+      )
+    })
+  })
+
   describe('validatePushFiles', () => {
-    it('accepts clean relative paths and rejects .git, traversal, unclean names, duplicates, and over-limit counts', () => {
+    it('accepts clean relative paths and rejects .git, traversal, unclean names, duplicates, prefix/case conflicts, and over-limit counts', () => {
       assert.deepEqual(
         validatePushFiles([
-          { name: 'main.tex', url: 'http://git-bridge:8000/api/p/1' },
+          { name: 'main.tex', url: `http://git-bridge:8000/api/${projectId}/1?key=k` },
           { name: 'sections/intro.tex' },
           { name: 'figs/plot.png' },
         ]),
         { ok: true }
       )
 
-      const dotGit = validatePushFiles([{ name: '.git/config' }])
-      assert.equal(dotGit.ok, false)
-      assert.equal(dotGit.code, 'invalidFiles')
-      assert.equal(dotGit.errors[0].state, 'disallowed')
+      for (const badDotGit of ['.git/config', '.GIT/HEAD', 'sub/.Git/index']) {
+        const dotGit = validatePushFiles([{ name: badDotGit }])
+        assert.equal(dotGit.ok, false)
+        assert.equal(dotGit.code, 'invalidFiles')
+        assert.equal(dotGit.errors[0].state, 'disallowed')
+      }
 
       const traversal = validatePushFiles([{ name: '../secret.tex' }])
       assert.equal(traversal.ok, false)
@@ -80,6 +206,22 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
       assert.equal(dup.ok, false)
       assert.equal(dup.errors[0].state, 'error')
 
+      // Prefix conflict (file and directory with same path)
+      const prefixConflict = validatePushFiles([
+        { name: 'foo' },
+        { name: 'foo/bar.tex' },
+      ])
+      assert.equal(prefixConflict.ok, false)
+      assert.equal(prefixConflict.code, 'invalidFiles')
+
+      // Intra-push folder case conflict
+      const dirCaseConflict = validatePushFiles([
+        { name: 'Src/a.tex' },
+        { name: 'src/b.tex' },
+      ])
+      assert.equal(dirCaseConflict.ok, false)
+      assert.equal(dirCaseConflict.code, 'invalidFiles')
+
       Settings.maxEntitiesPerProject = 1
       const tooMany = validatePushFiles([
         { name: 'a.tex' },
@@ -91,7 +233,13 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
   })
 
   describe('processPush', () => {
-    it('merges added/modified files, deletes removed files with git-bridge source, flushes history, and posts upToDate', async () => {
+    it('deletes removed files before merging added/modified files with git-bridge source, flushes history, and posts upToDate', async () => {
+      const server = await startMockGitBridgeServer({
+        files: { [`/api/${projectId}/file-1`]: 'updated content' },
+      })
+      Settings.apis.gitBridge.url = server.baseUrl
+
+      const callOrder = []
       sinon
         .stub(GitBridgeHistoryClient, 'getLatestVersionInfo')
         .onFirstCall()
@@ -100,38 +248,28 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
         .resolves({ latestVerId: 11 })
 
       sinon
-        .stub(FileWriter.promises, 'writeUrlToDisk')
+        .stub(FileWriter.promises, 'writeStreamToDisk')
         .resolves('/tmp/git-bridge-file-1')
 
       sinon.stub(ProjectEntityHandler.promises, 'getAllEntities').resolves({
         docs: [{ path: '/main.tex' }, { path: '/old.tex' }],
         files: [{ path: '/keep.png' }, { path: '/removed.png' }],
+        folders: [{ path: '/' }],
       })
+      const deleteStub = sinon
+        .stub(EditorController.promises, 'deleteEntityWithPath')
+        .callsFake(async (_pid, p) => {
+          callOrder.push(`delete:${p}`)
+        })
       const mergeStub = sinon
         .stub(UpdateMerger.promises, '_mergeUpdate')
-        .resolves({})
-      const deleteStub = sinon
-        .stub(UpdateMerger.promises, 'deleteUpdate')
-        .resolves()
+        .callsFake(async (_uid, _pid, p) => {
+          callOrder.push(`merge:${p}`)
+          return {}
+        })
       const flushStub = sinon
         .stub(HistoryManager.promises, 'flushProject')
         .resolves()
-
-      // Intercept postback via fetchNothing -> node-fetch uses global/mock; let's stub fetchNothing?
-      // Instead, test with a local HTTP server or spy on sendPostback? We want to test real behavior:
-      // Spin up a tiny ephemeral in-process HTTP server for postback!
-      const http = await import('node:http')
-      const server = http.createServer((req, res) => {
-        let data = ''
-        req.on('data', chunk => (data += chunk))
-        req.on('end', () => {
-          postbacks.push(JSON.parse(data))
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ code: 'success' }))
-        })
-      })
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-      const { port } = server.address()
 
       try {
         await GitBridgePushHandler.processPush({
@@ -139,15 +277,23 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
           projectId,
           latestVerId: 10,
           files: [
-            { name: 'main.tex', url: 'http://git-bridge:8000/api/p/1?key=k' },
+            {
+              name: 'main.tex',
+              url: `${server.baseUrl}/api/${projectId}/file-1?key=k1`,
+            },
             { name: 'keep.png' },
           ],
-          postbackUrl: `http://127.0.0.1:${port}/postback`,
+          postbackUrl: `${server.baseUrl}/api/${projectId}/k1/postback`,
         })
       } finally {
-        await new Promise(resolve => server.close(resolve))
+        await server.close()
       }
 
+      assert.deepEqual(callOrder, [
+        'delete:/old.tex',
+        'delete:/removed.png',
+        'merge:/main.tex',
+      ])
       assert.equal(mergeStub.calledOnce, true)
       assert.deepEqual(mergeStub.firstCall.args, [
         userId,
@@ -160,33 +306,93 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
       assert.deepEqual(
         deleteStub.getCalls().map(c => c.args),
         [
-          [userId, projectId, '/old.tex', GIT_BRIDGE_SOURCE],
-          [userId, projectId, '/removed.png', GIT_BRIDGE_SOURCE],
+          [projectId, '/old.tex', GIT_BRIDGE_SOURCE, userId],
+          [projectId, '/removed.png', GIT_BRIDGE_SOURCE, userId],
         ]
       )
       assert.equal(flushStub.calledOnceWith(projectId), true)
-      assert.equal(fsPromises.unlink.calledOnceWith('/tmp/git-bridge-file-1'), true)
-      assert.deepEqual(postbacks, [{ code: 'upToDate', latestVerId: 11 }])
+      assert.equal(
+        fsPromises.unlink.calledOnceWith('/tmp/git-bridge-file-1'),
+        true
+      )
+      assert.deepEqual(server.postbacks, [{ code: 'upToDate', latestVerId: 11 }])
     })
 
-    it('sends outOfDate postback when version advances after acquiring lock', async () => {
+    it('handles case-only folder rename without losing files (deletes old file, prunes old folder, then merges)', async () => {
+      const server = await startMockGitBridgeServer({
+        files: { [`/api/${projectId}/file-1`]: 'hello' },
+      })
+      Settings.apis.gitBridge.url = server.baseUrl
+
+      const callOrder = []
       sinon
         .stub(GitBridgeHistoryClient, 'getLatestVersionInfo')
-        .resolves({ latestVerId: 12 })
-      const mergeStub = sinon.stub(UpdateMerger.promises, '_mergeUpdate')
-
-      const http = await import('node:http')
-      const server = http.createServer((req, res) => {
-        let data = ''
-        req.on('data', chunk => (data += chunk))
-        req.on('end', () => {
-          postbacks.push(JSON.parse(data))
-          res.writeHead(204)
-          res.end()
-        })
+        .onFirstCall()
+        .resolves({ latestVerId: 3 })
+        .onSecondCall()
+        .resolves({ latestVerId: 4 })
+      sinon
+        .stub(FileWriter.promises, 'writeStreamToDisk')
+        .resolves('/tmp/git-bridge-case-1')
+      sinon.stub(ProjectEntityHandler.promises, 'getAllEntities').resolves({
+        docs: [{ path: '/src/sub/a.tex' }],
+        files: [],
+        folders: [{ path: '/' }, { path: '/src' }, { path: '/src/sub' }],
       })
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-      const { port } = server.address()
+      sinon
+        .stub(EditorController.promises, 'deleteEntityWithPath')
+        .callsFake(async (_pid, p) => {
+          callOrder.push(`delete:${p}`)
+        })
+      sinon
+        .stub(UpdateMerger.promises, '_mergeUpdate')
+        .callsFake(async (_uid, _pid, p) => {
+          callOrder.push(`merge:${p}`)
+          return {}
+        })
+      sinon.stub(HistoryManager.promises, 'flushProject').resolves()
+
+      try {
+        await GitBridgePushHandler.processPush({
+          userId,
+          projectId,
+          latestVerId: 3,
+          files: [
+            {
+              name: 'Src/sub/a.tex',
+              url: `${server.baseUrl}/api/${projectId}/file-1?key=k1`,
+            },
+          ],
+          postbackUrl: `${server.baseUrl}/api/${projectId}/k1/postback`,
+        })
+      } finally {
+        await server.close()
+      }
+
+      assert.deepEqual(callOrder, [
+        'delete:/src/sub/a.tex',
+        'delete:/src/sub',
+        'delete:/src',
+        'merge:/Src/sub/a.tex',
+      ])
+      assert.deepEqual(server.postbacks, [{ code: 'upToDate', latestVerId: 4 }])
+    })
+
+    it('propagates non-NotFoundError deletion failures as error postback instead of upToDate', async () => {
+      const server = await startMockGitBridgeServer()
+      Settings.apis.gitBridge.url = server.baseUrl
+
+      sinon
+        .stub(GitBridgeHistoryClient, 'getLatestVersionInfo')
+        .resolves({ latestVerId: 10 })
+      sinon.stub(ProjectEntityHandler.promises, 'getAllEntities').resolves({
+        docs: [{ path: '/main.tex' }, { path: '/stuck.tex' }],
+        files: [],
+        folders: [{ path: '/' }],
+      })
+      sinon
+        .stub(EditorController.promises, 'deleteEntityWithPath')
+        .rejects(new Error('mongo write error'))
 
       try {
         await GitBridgePushHandler.processPush({
@@ -194,38 +400,92 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
           projectId,
           latestVerId: 10,
           files: [{ name: 'main.tex' }],
-          postbackUrl: `http://127.0.0.1:${port}/postback`,
+          postbackUrl: `${server.baseUrl}/api/${projectId}/k1/postback`,
         })
       } finally {
-        await new Promise(resolve => server.close(resolve))
+        await server.close()
+      }
+
+      assert.deepEqual(server.postbacks, [{ code: 'error' }])
+    })
+
+    it('ignores NotFoundError during deletion and continues cleanly', async () => {
+      const server = await startMockGitBridgeServer()
+      Settings.apis.gitBridge.url = server.baseUrl
+
+      sinon
+        .stub(GitBridgeHistoryClient, 'getLatestVersionInfo')
+        .onFirstCall()
+        .resolves({ latestVerId: 10 })
+        .onSecondCall()
+        .resolves({ latestVerId: 11 })
+      sinon.stub(ProjectEntityHandler.promises, 'getAllEntities').resolves({
+        docs: [{ path: '/main.tex' }, { path: '/already-gone.tex' }],
+        files: [],
+        folders: [{ path: '/' }],
+      })
+      sinon
+        .stub(EditorController.promises, 'deleteEntityWithPath')
+        .rejects(new Errors.NotFoundError('gone'))
+      sinon.stub(HistoryManager.promises, 'flushProject').resolves()
+
+      try {
+        await GitBridgePushHandler.processPush({
+          userId,
+          projectId,
+          latestVerId: 10,
+          files: [{ name: 'main.tex' }],
+          postbackUrl: `${server.baseUrl}/api/${projectId}/k1/postback`,
+        })
+      } finally {
+        await server.close()
+      }
+
+      assert.deepEqual(server.postbacks, [{ code: 'upToDate', latestVerId: 11 }])
+    })
+
+    it('sends outOfDate postback when version advances after acquiring lock', async () => {
+      const server = await startMockGitBridgeServer()
+      Settings.apis.gitBridge.url = server.baseUrl
+
+      sinon
+        .stub(GitBridgeHistoryClient, 'getLatestVersionInfo')
+        .resolves({ latestVerId: 12 })
+      const mergeStub = sinon.stub(UpdateMerger.promises, '_mergeUpdate')
+
+      try {
+        await GitBridgePushHandler.processPush({
+          userId,
+          projectId,
+          latestVerId: 10,
+          files: [{ name: 'main.tex' }],
+          postbackUrl: `${server.baseUrl}/api/${projectId}/k1/postback`,
+        })
+      } finally {
+        await server.close()
       }
 
       assert.equal(mergeStub.called, false)
-      assert.equal(postbacks.length, 1)
-      assert.equal(postbacks[0].code, 'outOfDate')
+      assert.equal(server.postbacks.length, 1)
+      assert.equal(server.postbacks[0].code, 'outOfDate')
     })
 
-    it('sends invalidFiles postback on oversized download without mutating project', async () => {
+    it('sends invalidFiles postback on oversized download or redirect without mutating project', async () => {
+      const server = await startMockGitBridgeServer({
+        files: { [`/api/${projectId}/huge`]: Buffer.alloc(64, 0x41) },
+        redirects: {
+          [`/api/${projectId}/redir`]: 'http://127.0.0.1:3054/internal',
+        },
+      })
+      Settings.apis.gitBridge.url = server.baseUrl
+
       sinon
         .stub(GitBridgeHistoryClient, 'getLatestVersionInfo')
         .resolves({ latestVerId: 10 })
       sinon
-        .stub(FileWriter.promises, 'writeUrlToDisk')
+        .stub(FileWriter.promises, 'writeStreamToDisk')
         .rejects(new FileTooLargeError('too large'))
       const mergeStub = sinon.stub(UpdateMerger.promises, '_mergeUpdate')
-
-      const http = await import('node:http')
-      const server = http.createServer((req, res) => {
-        let data = ''
-        req.on('data', chunk => (data += chunk))
-        req.on('end', () => {
-          postbacks.push(JSON.parse(data))
-          res.writeHead(204)
-          res.end()
-        })
-      })
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-      const { port } = server.address()
 
       try {
         await GitBridgePushHandler.processPush({
@@ -233,40 +493,40 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
           projectId,
           latestVerId: 10,
           files: [
-            { name: 'huge.bin', url: 'http://git-bridge:8000/api/p/1?key=k' },
+            {
+              name: 'huge.bin',
+              url: `${server.baseUrl}/api/${projectId}/huge?key=k1`,
+            },
+            {
+              name: 'redir.tex',
+              url: `${server.baseUrl}/api/${projectId}/redir?key=k1`,
+            },
           ],
-          postbackUrl: `http://127.0.0.1:${port}/postback`,
+          postbackUrl: `${server.baseUrl}/api/${projectId}/k1/postback`,
         })
       } finally {
-        await new Promise(resolve => server.close(resolve))
+        await server.close()
       }
 
       assert.equal(mergeStub.called, false)
-      assert.deepEqual(postbacks, [
+      assert.deepEqual(server.postbacks, [
         {
           code: 'invalidFiles',
-          errors: [{ file: 'huge.bin', state: 'error' }],
+          errors: [
+            { file: 'huge.bin', state: 'error' },
+            { file: 'redir.tex', state: 'error' },
+          ],
         },
       ])
     })
 
     it('sends error postback when an unexpected failure occurs', async () => {
+      const server = await startMockGitBridgeServer()
+      Settings.apis.gitBridge.url = server.baseUrl
+
       sinon
         .stub(GitBridgeHistoryClient, 'getLatestVersionInfo')
         .rejects(new Error('history down'))
-
-      const http = await import('node:http')
-      const server = http.createServer((req, res) => {
-        let data = ''
-        req.on('data', chunk => (data += chunk))
-        req.on('end', () => {
-          postbacks.push(JSON.parse(data))
-          res.writeHead(204)
-          res.end()
-        })
-      })
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-      const { port } = server.address()
 
       try {
         await GitBridgePushHandler.processPush({
@@ -274,17 +534,19 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
           projectId,
           latestVerId: 10,
           files: [{ name: 'main.tex' }],
-          postbackUrl: `http://127.0.0.1:${port}/postback`,
+          postbackUrl: `${server.baseUrl}/api/${projectId}/k1/postback`,
         })
       } finally {
-        await new Promise(resolve => server.close(resolve))
+        await server.close()
       }
 
-      assert.deepEqual(postbacks, [{ code: 'error' }])
+      assert.deepEqual(server.postbacks, [{ code: 'error' }])
     })
   })
 
   describe('GitBridgeController.pushSnapshot', () => {
+    const validPostbackUrl = `http://git-bridge:8000/api/${projectId}/key123/postback`
+
     function makeRes() {
       const res = {
         statusCode: 200,
@@ -318,7 +580,7 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
         GitBridgeController.pushSnapshot(
           {
             params: { projectId },
-            body: { latestVerId: 5, files: [], postbackUrl },
+            body: { latestVerId: 5, files: [], postbackUrl: validPostbackUrl },
             oauth_user: { _id: userId },
           },
           res,
@@ -326,6 +588,68 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
         )
       })
       assert.equal(res.statusCode, 403)
+    })
+
+    it('rejects untrusted postbackUrl or file.url with 400 (SSRF protection)', async () => {
+      sinon.stub(GitBridgeAuthorization, 'resolveProjectAccess').resolves({
+        exists: true,
+        project: { _id: projectId },
+        privilegeLevel: PrivilegeLevels.OWNER,
+      })
+      const pushStub = sinon.stub(GitBridgePushHandler, 'processPush')
+
+      // Bad postbackUrl
+      const resBadPb = makeRes()
+      await new Promise((resolve, reject) => {
+        resBadPb.json.callsFake(body => {
+          resBadPb.jsonBody = body
+          resolve()
+          return resBadPb
+        })
+        GitBridgeController.pushSnapshot(
+          {
+            params: { projectId },
+            body: {
+              latestVerId: 5,
+              files: [],
+              postbackUrl: `http://127.0.0.1:3054/api/${projectId}/k/postback`,
+            },
+            oauth_user: { _id: userId },
+          },
+          resBadPb,
+          reject
+        )
+      })
+      assert.equal(resBadPb.statusCode, 400)
+      assert.equal(resBadPb.jsonBody.error, 'invalid_postback_url')
+
+      // Bad file.url
+      const resBadFile = makeRes()
+      await new Promise((resolve, reject) => {
+        resBadFile.json.callsFake(body => {
+          resBadFile.jsonBody = body
+          resolve()
+          return resBadFile
+        })
+        GitBridgeController.pushSnapshot(
+          {
+            params: { projectId },
+            body: {
+              latestVerId: 5,
+              files: [
+                { name: 'leak.txt', url: 'http://127.0.0.1:3054/status' },
+              ],
+              postbackUrl: validPostbackUrl,
+            },
+            oauth_user: { _id: userId },
+          },
+          resBadFile,
+          reject
+        )
+      })
+      assert.equal(resBadFile.statusCode, 400)
+      assert.equal(resBadFile.jsonBody.error, 'invalid_file_url')
+      assert.equal(pushStub.called, false)
     })
 
     it('immediately returns outOfDate when latestVerId lags behind current version', async () => {
@@ -349,7 +673,7 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
         GitBridgeController.pushSnapshot(
           {
             params: { projectId },
-            body: { latestVerId: 7, files: [], postbackUrl },
+            body: { latestVerId: 7, files: [], postbackUrl: validPostbackUrl },
             oauth_user: { _id: userId },
           },
           res,
@@ -384,7 +708,11 @@ describe('GitBridgePushHandler & pushSnapshot', () => {
         GitBridgeController.pushSnapshot(
           {
             params: { projectId },
-            body: { latestVerId: 7, files: [{ name: 'main.tex' }], postbackUrl },
+            body: {
+              latestVerId: 7,
+              files: [{ name: 'main.tex' }],
+              postbackUrl: validPostbackUrl,
+            },
             oauth_user: { _id: userId },
           },
           res,

@@ -276,6 +276,23 @@ describe('Oauth2TokenManager', () => {
     )
   })
 
+  it('rejects valid tokens belonging to a suspended user', async () => {
+    const created = await Oauth2TokenManager.createPersonalToken(userId)
+    User.findById.restore()
+    sinon.stub(User, 'findById').returns({
+      lean: async () => ({
+        _id: userId,
+        email: 'suspended@example.com',
+        suspended: true,
+      }),
+    })
+
+    const verified = await Oauth2TokenManager.verifyAccessToken(
+      created.accessToken
+    )
+    assert.equal(verified, null)
+  })
+
   it('cleans up user tokens on user deletion hook', async () => {
     const otherUserId = new ObjectId()
     await Oauth2TokenManager.createPersonalToken(userId)
