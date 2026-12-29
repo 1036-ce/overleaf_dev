@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "files": ["./ce-optional-types.d.ts"],
+  "exclude": [
+    "**/*.min.js",
+    "./modules/writefull/frontend/js/integration/src/vite-env.d.ts",
+    // These dev tools and tests import runtime code absent from the CE checkout.
+    "./cypress/support/webpack.cypress.ts",
+    "./modules/full-project-search/stories/full-project-search.stories.tsx",
+    "./test/frontend/components/shared/language-picker.spec.tsx",
+    "./test/frontend/features/group-management/components/domain-capture.spec.tsx",
+    "./test/frontend/features/source-editor/workbench-assistant-pointer-detection.test.ts",
+    "./test/frontend/features/workbench/chat.spec.tsx"
+  ]
+}
