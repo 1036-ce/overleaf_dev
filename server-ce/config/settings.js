@@ -272,9 +272,33 @@ const settings = {
 
   currentImageName: process.env.TEX_LIVE_DOCKER_IMAGE,
 
+  enableGitBridge: process.env.ENABLE_GIT_BRIDGE === 'true',
+  gitBridgePublicBaseUrl:
+    process.env.OVERLEAF_GIT_BRIDGE_PUBLIC_BASE_URL ||
+    `${siteUrl.replace(/\/$/, '')}/git`,
+  oauth2Server: {
+    maxTokensPerUser: parseIntOrFail(
+      process.env.OVERLEAF_OAUTH_TOKEN_MAX_PER_USER || 10
+    ),
+    ...(process.env.OVERLEAF_OAUTH_TOKEN_SECRET
+      ? {
+          accessTokenEncryptorOptions: {
+            cipherLabel: '2026.1-v3',
+            cipherPasswords: {
+              '2026.1-v3': process.env.OVERLEAF_OAUTH_TOKEN_SECRET,
+            },
+          },
+        }
+      : {}),
+  },
+
   apis: {
+    gitBridge: {
+      url: process.env.OVERLEAF_GIT_BRIDGE_URL || 'http://git-bridge:8000',
+    },
     web: {
       url: 'http://127.0.0.1:3000',
+      urlForGitBridge: process.env.OVERLEAF_WEB_URL_FOR_GIT_BRIDGE,
       user: httpAuthUser,
       pass: httpAuthPass,
     },
@@ -487,6 +511,16 @@ switch (process.env.OVERLEAF_FILESTORE_BACKEND) {
 }
 
 settings.converter = process.env.CONVERTER || 'pdftocairo'
+
+if (
+  settings.enableGitBridge &&
+  (!process.env.OVERLEAF_OAUTH_TOKEN_SECRET ||
+    process.env.OVERLEAF_OAUTH_TOKEN_SECRET.length < 16)
+) {
+  throw new Error(
+    'ENABLE_GIT_BRIDGE is true, but OVERLEAF_OAUTH_TOKEN_SECRET is missing or shorter than 16 characters'
+  )
+}
 
 if (
   !settings.trustedProxyIps.includes('loopback') &&

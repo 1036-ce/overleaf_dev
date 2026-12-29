@@ -1,0 +1,184 @@
+import { pipeline } from 'node:stream/promises'
+import { expressify } from '@overleaf/promise-utils'
+import { RequestFailedError } from '@overleaf/fetch-utils'
+import Settings from '@overleaf/settings'
+import logger from '@overleaf/logger'
+import { parseReq, z } from '../../../../app/src/infrastructure/Validation.mjs'
+import HistoryManager from '../../../../app/src/Features/History/HistoryManager.mjs'
+import Errors from '../../../../app/src/Features/Errors/Errors.js'
+import GitBridgeAuthorization from './GitBridgeAuthorization.mjs'
+import GitBridgeHistoryClient from './GitBridgeHistoryClient.mjs'
+import GitBridgeBlobSigner from './GitBridgeBlobSigner.mjs'
+
+const projectIdSchema = z.string().regex(/^[0-9a-f]{24}$/i, 'Invalid projectId')
+
+const docParamsSchema = z.object({
+  params: z.object({
+    projectId: projectIdSchema,
+  }),
+})
+
+const snapshotParamsSchema = z.object({
+  params: z.object({
+    projectId: projectIdSchema,
+    version: z.coerce.number().int().min(0),
+  }),
+})
+
+const blobRequestSchema = z.object({
+  params: z.object({
+    projectId: projectIdSchema,
+    hash: z.string().regex(/^[0-9a-f]{40}$/i, 'Invalid blob hash'),
+  }),
+  query: z.object({
+    token: z.string().min(1),
+  }),
+})
+
+function ensureGitBridgeEnabled(req, res, next) {
+  if (!Settings.enableGitBridge) {
+    return res.status(404).json({
+      error: 'git_bridge_disabled',
+      message: 'Git Bridge is not enabled',
+    })
+  }
+  return next()
+}
+
+function resolveBlobBaseUrl(req) {
+  if (Settings.apis?.web?.urlForGitBridge) {
+    return Settings.apis.web.urlForGitBridge
+  }
+  const host = req.get?.('host')
+  if (host) {
+    const protocol = req.protocol || 'http'
+    return `${protocol}://${host}`
+  }
+  return Settings.apis?.web?.url || 'http://127.0.0.1:3000'
+}
+
+async function authorizeReadAccess(req, res, projectId) {
+  const userId = req.oauth_user?._id
+  const { exists, project, privilegeLevel } =
+    await GitBridgeAuthorization.resolveProjectAccess(userId, projectId)
+
+  if (!exists) {
+    res.status(404).json({ status: 404, message: 'Not Found' })
+    return null
+  }
+  if (!GitBridgeAuthorization.canReadWithPrivilege(privilegeLevel)) {
+    res.status(403).json({ status: 403, message: 'Forbidden' })
+    return null
+  }
+  return { project, privilegeLevel }
+}
+
+async function getDoc(req, res) {
+  const { params } = parseReq(req, docParamsSchema)
+  const { projectId } = params
+
+  const access = await authorizeReadAccess(req, res, projectId)
+  if (!access) {
+    return
+  }
+
+  if (GitBridgeAuthorization.projectHasDotGit(access.project)) {
+    return res.status(409).json({
+      code: 'projectHasDotGit',
+      message: 'Project contains a .git folder',
+    })
+  }
+
+  try {
+    const docInfo = await GitBridgeHistoryClient.getLatestVersionInfo(projectId)
+    return res.status(200).json(docInfo)
+  } catch (err) {
+    if (err instanceof RequestFailedError && err.response?.status === 404) {
+      return res.status(404).json({ status: 404, message: 'Not Found' })
+    }
+    throw err
+  }
+}
+
+async function getSavedVers(req, res) {
+  const { params } = parseReq(req, docParamsSchema)
+  const { projectId } = params
+
+  const access = await authorizeReadAccess(req, res, projectId)
+  if (!access) {
+    return
+  }
+
+  const savedVers = await GitBridgeHistoryClient.getSavedVersions(projectId)
+  return res.status(200).json(savedVers)
+}
+
+async function getSnapshotForVersion(req, res) {
+  const { params } = parseReq(req, snapshotParamsSchema)
+  const { projectId, version } = params
+
+  const access = await authorizeReadAccess(req, res, projectId)
+  if (!access) {
+    return
+  }
+
+  const blobBaseUrl = resolveBlobBaseUrl(req)
+  try {
+    const snapshot = await GitBridgeHistoryClient.getSnapshotForVersion(
+      projectId,
+      version,
+      blobBaseUrl
+    )
+    return res.status(200).json(snapshot)
+  } catch (err) {
+    if (err instanceof RequestFailedError && err.response?.status === 404) {
+      return res.status(404).json({ status: 404, message: 'Not Found' })
+    }
+    throw err
+  }
+}
+
+async function getBlob(req, res) {
+  const { params, query } = parseReq(req, blobRequestSchema)
+  const { projectId, hash } = params
+
+  if (!GitBridgeBlobSigner.verifyBlobToken(projectId, hash, query.token)) {
+    return res.status(401).json({
+      error: 'invalid_blob_token',
+      message: 'Blob download token is invalid or expired',
+    })
+  }
+
+  try {
+    const blob = await HistoryManager.promises.requestBlobWithProjectId(
+      projectId,
+      hash
+    )
+    if (Number.isFinite(blob.contentLength)) {
+      res.setHeader('Content-Length', String(blob.contentLength))
+    }
+    res.setHeader('Content-Type', 'application/octet-stream')
+    res.setHeader('Cache-Control', 'private, max-age=300')
+    await pipeline(blob.stream, res)
+  } catch (err) {
+    if (err instanceof Errors.NotFoundError) {
+      if (!res.headersSent) {
+        return res.status(404).json({ status: 404, message: 'Not Found' })
+      }
+      return
+    }
+    if (err?.code === 'ERR_STREAM_PREMATURE_CLOSE') {
+      logger.warn({ err, projectId, hash }, 'git-bridge blob stream closed early')
+      return
+    }
+    throw err
+  }
+}
+
+export default {
+  ensureGitBridgeEnabled,
+  getDoc: expressify(getDoc),
+  getSavedVers: expressify(getSavedVers),
+  getSnapshotForVersion: expressify(getSnapshotForVersion),
+  getBlob: expressify(getBlob),
+}

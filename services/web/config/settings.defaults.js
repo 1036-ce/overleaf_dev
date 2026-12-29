@@ -275,6 +275,9 @@ module.exports = {
     // For legacy reasons, we need to populate the below objects.
     v1: {},
     recurly: {},
+    gitBridge: {
+      url: process.env.OVERLEAF_GIT_BRIDGE_URL || 'http://git-bridge:8000',
+    },
   },
 
   // Defines which features are allowed in the
@@ -300,6 +303,24 @@ module.exports = {
   // Where your instance of Overleaf Community Edition/Server Pro can be found publicly. Used in emails
   // that are sent out, generated links, etc.
   siteUrl: (siteUrl = process.env.PUBLIC_URL || 'http://127.0.0.1:3000'),
+
+  enableGitBridge: process.env.ENABLE_GIT_BRIDGE === 'true',
+  gitBridgePublicBaseUrl:
+    process.env.OVERLEAF_GIT_BRIDGE_PUBLIC_BASE_URL ||
+    `${siteUrl.replace(/\/$/, '')}/git`,
+  oauth2Server: {
+    maxTokensPerUser: intFromEnv('OVERLEAF_OAUTH_TOKEN_MAX_PER_USER', 10),
+    ...(process.env.OVERLEAF_OAUTH_TOKEN_SECRET
+      ? {
+          accessTokenEncryptorOptions: {
+            cipherLabel: '2026.1-v3',
+            cipherPasswords: {
+              '2026.1-v3': process.env.OVERLEAF_OAUTH_TOKEN_SECRET,
+            },
+          },
+        }
+      : {}),
+  },
 
   isCodeSpace: process.env.IS_CODE_SPACE === 'true',
   isDevEnv: process.env.NODE_ENV === 'development',
@@ -1083,6 +1104,8 @@ module.exports = {
 
   moduleImportSequence: [
     'history-v1',
+    'oauth2-server',
+    'git-bridge',
     'launchpad',
     'server-ce-scripts',
     'user-activate',
