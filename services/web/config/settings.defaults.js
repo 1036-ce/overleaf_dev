@@ -1052,7 +1052,12 @@ module.exports = {
     editorLeftMenuManageTemplate: [],
     menubarExtraComponents: [],
     insertMenuSections: [],
-    oauth2Server: [],
+    oauth2Server: [
+      Path.resolve(
+        __dirname,
+        '../modules/oauth2-server/frontend/js/components/git-bridge-tokens-widget.tsx'
+      ),
+    ],
     managedGroupSubscriptionEnrollmentNotification: [],
     managedGroupEnrollmentInvite: [],
     ssoCertificateInfo: [],
