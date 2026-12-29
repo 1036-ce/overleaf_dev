@@ -22,7 +22,11 @@ function parseEnvCatalog() {
 
     const id = suffix.slice(0, separatorIndex)
     const field = suffix.slice(separatorIndex + 2)
-    const existing = images.find(image => image.id === id) || { id }
+    let existing = images.find(image => image.id === id)
+    if (!existing) {
+      existing = { id }
+      images.push(existing)
+    }
 
     if (field === 'IMAGE') {
       existing.image = value
