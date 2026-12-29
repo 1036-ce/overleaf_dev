@@ -27,6 +27,12 @@ function mountRoutes(router) {
     GitBridgeController.getSnapshotForVersion
   )
 
+  router.post(
+    '/api/v0/docs/:projectId/snapshots',
+    ...oauthReadHandlers,
+    GitBridgeController.pushSnapshot
+  )
+
   // Signed short-lived blob proxy fetched directly by git-bridge without Authorization header
   router.get(
     '/api/v0/docs/:projectId/blobs/:hash',

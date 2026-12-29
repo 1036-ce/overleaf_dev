@@ -9,6 +9,7 @@ import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import GitBridgeAuthorization from './GitBridgeAuthorization.mjs'
 import GitBridgeHistoryClient from './GitBridgeHistoryClient.mjs'
 import GitBridgeBlobSigner from './GitBridgeBlobSigner.mjs'
+import GitBridgePushHandler from './GitBridgePushHandler.mjs'
 
 const projectIdSchema = z.string().regex(/^[0-9a-f]{24}$/i, 'Invalid projectId')
 
@@ -32,6 +33,35 @@ const blobRequestSchema = z.object({
   }),
   query: z.object({
     token: z.string().min(1),
+  }),
+})
+
+const pushSnapshotSchema = z.object({
+  params: z.object({
+    projectId: projectIdSchema,
+  }),
+  body: z.object({
+    latestVerId: z.coerce.number().int().min(0),
+    files: z.array(
+      z.object({
+        name: z.string(),
+        url: z
+          .string()
+          .url()
+          .refine(
+            val => val.startsWith('http://') || val.startsWith('https://'),
+            'Only http/https file URLs are allowed'
+          )
+          .optional(),
+      })
+    ),
+    postbackUrl: z
+      .string()
+      .url()
+      .refine(
+        val => val.startsWith('http://') || val.startsWith('https://'),
+        'Only http/https postback URLs are allowed'
+      ),
   }),
 })
 
@@ -175,10 +205,74 @@ async function getBlob(req, res) {
   }
 }
 
+async function authorizeWriteAccess(req, res, projectId) {
+  const userId = req.oauth_user?._id
+  const { exists, project, privilegeLevel } =
+    await GitBridgeAuthorization.resolveProjectAccess(userId, projectId)
+
+  if (!exists) {
+    res.status(404).json({ status: 404, message: 'Not Found' })
+    return null
+  }
+  if (!GitBridgeAuthorization.canWriteWithPrivilege(privilegeLevel)) {
+    res.status(403).json({ status: 403, message: 'Forbidden' })
+    return null
+  }
+  return { project, privilegeLevel }
+}
+
+async function pushSnapshot(req, res) {
+  const { params, body } = parseReq(req, pushSnapshotSchema)
+  const { projectId } = params
+  const { latestVerId, files, postbackUrl } = body
+
+  const access = await authorizeWriteAccess(req, res, projectId)
+  if (!access) {
+    return
+  }
+
+  let currentInfo
+  try {
+    currentInfo = await GitBridgeHistoryClient.getLatestVersionInfo(projectId)
+  } catch (err) {
+    if (err instanceof RequestFailedError && err.response?.status === 404) {
+      return res.status(404).json({ status: 404, message: 'Not Found' })
+    }
+    throw err
+  }
+
+  if (currentInfo.latestVerId !== latestVerId) {
+    return res.status(200).json({
+      code: 'outOfDate',
+      message: 'Out of Date',
+    })
+  }
+
+  const userId = req.oauth_user._id.toString()
+  res.status(202).json({
+    code: 'accepted',
+    message: 'Accepted',
+  })
+
+  // Process merge and deliver postback asynchronously after responding
+  setImmediate(() => {
+    GitBridgePushHandler.processPush({
+      userId,
+      projectId,
+      latestVerId,
+      files,
+      postbackUrl,
+    }).catch(err => {
+      logger.err({ err, projectId, userId }, 'unhandled error in git-bridge push')
+    })
+  })
+}
+
 export default {
   ensureGitBridgeEnabled,
   getDoc: expressify(getDoc),
   getSavedVers: expressify(getSavedVers),
   getSnapshotForVersion: expressify(getSnapshotForVersion),
   getBlob: expressify(getBlob),
+  pushSnapshot: expressify(pushSnapshot),
 }
