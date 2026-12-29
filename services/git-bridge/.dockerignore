@@ -2,6 +2,7 @@
 !start.sh
 !server-pro-start.sh
 !dev-env-start.sh
+!docker-entrypoint.sh
 !/conf
 !/lib
 !/src/main

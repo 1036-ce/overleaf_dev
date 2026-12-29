@@ -33,6 +33,13 @@ services:
       # IMPORTANT: Required for invite token generation
       # OVERLEAF_INVITE_TOKEN_SECRET: generate with `openssl rand -base64 32`
 
+      # Git Bridge (optional, requires git-bridge service and OVERLEAF_OAUTH_TOKEN_SECRET >= 16 chars)
+      # ENABLE_GIT_BRIDGE: "true"
+      # OVERLEAF_OAUTH_TOKEN_SECRET: generate with `openssl rand -base64 32`
+      # OVERLEAF_GIT_BRIDGE_URL: http://git-bridge:8000
+      # OVERLEAF_WEB_URL_FOR_GIT_BRIDGE: http://sharelatex
+      # OVERLEAF_GIT_BRIDGE_PUBLIC_BASE_URL: http://localhost/git
+
       ENABLED_LINKED_FILE_TYPES: "project_file,project_output_file"
 
       # Enables Thumbnail generation using ImageMagick
@@ -132,6 +139,25 @@ services:
     container_name: redis
     volumes:
       - ~/redis_data:/data
+
+  git-bridge:
+    restart: always
+    image: sharelatex/git-bridge
+    build:
+      context: ./services/git-bridge
+      dockerfile: Dockerfile
+    container_name: git-bridge
+    volumes:
+      - ~/git_bridge_data:/var/lib/git-bridge
+    environment:
+      GIT_BRIDGE_PORT: "8000"
+      GIT_BRIDGE_BIND_IP: "0.0.0.0"
+      GIT_BRIDGE_ROOT_DIR: /var/lib/git-bridge
+      GIT_BRIDGE_API_BASE_URL: http://sharelatex/api/v0
+      GIT_BRIDGE_OAUTH2_SERVER: http://sharelatex
+      GIT_BRIDGE_POSTBACK_BASE_URL: http://git-bridge:8000
+      GIT_BRIDGE_SWAPSTORE_TYPE: noop
+      GIT_BRIDGE_SERVICE_NAME: Overleaf
 
   # ldap:
   #    restart: always

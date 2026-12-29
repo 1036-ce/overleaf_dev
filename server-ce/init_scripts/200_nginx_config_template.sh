@@ -35,6 +35,37 @@ if [ -f "${nginx_template_file}" ]; then
     < "${nginx_template_file}" \
     > "${nginx_config_file}"
 
+  vhost_extras_dir="${nginx_dir}/vhost-extras/overleaf"
+  git_bridge_conf="${vhost_extras_dir}/git-bridge.conf"
+  mkdir -p "${vhost_extras_dir}"
+
+  if [ "${ENABLE_GIT_BRIDGE:-false}" = "true" ]; then
+    git_bridge_url="${OVERLEAF_GIT_BRIDGE_URL:-http://git-bridge:8000}"
+    git_bridge_url="${git_bridge_url%/}"
+    echo "Nginx: enabling /git/ proxy to ${git_bridge_url}"
+    cat > "${git_bridge_conf}" <<EOF
+location ^~ /git/ {
+	resolver 127.0.0.11 ipv6=off valid=30s;
+	set \$git_bridge_upstream "${git_bridge_url}";
+	rewrite ^/git/(.*)\$ /\$1 break;
+	proxy_pass \$git_bridge_upstream;
+	proxy_http_version 1.1;
+	proxy_set_header Host \$http_host;
+	proxy_set_header X-Forwarded-Host \$http_host;
+	proxy_set_header X-Forwarded-Proto \$scheme;
+	proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+	proxy_set_header X-Real-IP \$remote_addr;
+	proxy_request_buffering off;
+	proxy_buffering off;
+	client_max_body_size 500m;
+	proxy_read_timeout 10m;
+	proxy_send_timeout 10m;
+}
+EOF
+  else
+    rm -f "${git_bridge_conf}"
+  fi
+
   echo "Checking Nginx config"
   nginx -t
 
