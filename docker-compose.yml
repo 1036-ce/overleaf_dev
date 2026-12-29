@@ -140,9 +140,14 @@ services:
     volumes:
       - ~/redis_data:/data
 
+  # Optional standalone Git Bridge service. Enable with:
+  #   ENABLE_GIT_BRIDGE=true + OVERLEAF_OAUTH_TOKEN_SECRET on sharelatex, and
+  #   `docker compose --profile git-bridge up -d`
   git-bridge:
+    profiles:
+      - git-bridge
     restart: always
-    image: sharelatex/git-bridge
+    image: ${OVERLEAF_GIT_BRIDGE_IMAGE:-ghcr.io/1036-ce/overleaf_dev-git-bridge:latest}
     build:
       context: ./services/git-bridge
       dockerfile: Dockerfile

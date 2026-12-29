@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, it } from 'vitest'
 import sinon from 'sinon'
 import Settings from '@overleaf/settings'
 import { ObjectId } from '../../../../app/src/infrastructure/mongodb.mjs'
+import LockManager from '../../../../app/src/infrastructure/LockManager.mjs'
 import { OauthApplication } from '../../../../app/src/models/OauthApplication.mjs'
 import { OauthAccessToken } from '../../../../app/src/models/OauthAccessToken.mjs'
 import { User } from '../../../../app/src/models/User.mjs'
@@ -50,6 +51,10 @@ describe('Oauth2TokenManager', () => {
     }
 
     tokenStore = []
+
+    sinon
+      .stub(LockManager.promises, 'runWithLock')
+      .callsFake(async (_ns, _id, fn) => await fn())
 
     sinon.stub(OauthApplication, 'findOneAndUpdate').returns({
       lean: sinon.stub().resolves({

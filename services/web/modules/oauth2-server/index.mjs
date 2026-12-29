@@ -13,6 +13,12 @@ const Oauth2ServerModule = {
   hooks: {
     promises: {
       cleanupPersonalAccessTokens: Oauth2TokenManager.cleanupUserTokens,
+      listPersonalAccessTokens: async userId => {
+        if (!Settings.enableGitBridge) {
+          return []
+        }
+        return await Oauth2TokenManager.listPersonalTokens(userId)
+      },
     },
   },
   async start() {

@@ -3,6 +3,7 @@ import AccessTokenEncryptor from '@overleaf/access-token-encryptor'
 import Settings from '@overleaf/settings'
 import logger from '@overleaf/logger'
 import { ObjectId } from '../../../../app/src/infrastructure/mongodb.mjs'
+import LockManager from '../../../../app/src/infrastructure/LockManager.mjs'
 import { OauthApplication } from '../../../../app/src/models/OauthApplication.mjs'
 import { OauthAccessToken } from '../../../../app/src/models/OauthAccessToken.mjs'
 import { User } from '../../../../app/src/models/User.mjs'
@@ -16,6 +17,7 @@ export const GIT_BRIDGE_APP_ID = 'overleaf-git-bridge'
 export const GIT_BRIDGE_APP_NAME = 'Overleaf Git Bridge'
 export const DEFAULT_MAX_TOKENS_PER_USER = 10
 const LAST_USED_AT_THROTTLE_MS = 60_000
+const TOKEN_CREATE_LOCK_NAMESPACE = 'oauth2-token-create'
 
 let indexesEnsured = false
 let cachedGitBridgeApp = null
@@ -221,16 +223,6 @@ async function createPersonalToken(
 
   const userObjectId = toObjectId(userId)
   const maxTokens = getMaxTokensPerUser()
-  const activeCount = await OauthAccessToken.countDocuments({
-    user_id: userObjectId,
-    scope,
-    type: PERSONAL_TOKEN_TYPE,
-    ...activeTokenFilter(now),
-  })
-
-  if (activeCount >= maxTokens) {
-    throw new TokenLimitExceededError(maxTokens)
-  }
 
   const app = await ensureGitBridgeApplication()
   const rawToken =
@@ -240,20 +232,38 @@ async function createPersonalToken(
     accessToken: rawToken,
   })
 
-  const tokenRecord = {
-    accessToken: encryptedToken,
-    accessTokenPartial,
-    type: PERSONAL_TOKEN_TYPE,
-    oauthApplication_id: app._id,
-    scope,
-    user_id: userObjectId,
-    createdAt: now,
-  }
-  if (parsedExpiresAt) {
-    tokenRecord.accessTokenExpiresAt = parsedExpiresAt
-  }
+  const created = await LockManager.promises.runWithLock(
+    TOKEN_CREATE_LOCK_NAMESPACE,
+    userObjectId.toString(),
+    async () => {
+      const activeCount = await OauthAccessToken.countDocuments({
+        user_id: userObjectId,
+        scope,
+        type: PERSONAL_TOKEN_TYPE,
+        ...activeTokenFilter(now),
+      })
 
-  const created = await OauthAccessToken.create(tokenRecord)
+      if (activeCount >= maxTokens) {
+        throw new TokenLimitExceededError(maxTokens)
+      }
+
+      const tokenRecord = {
+        accessToken: encryptedToken,
+        accessTokenPartial,
+        type: PERSONAL_TOKEN_TYPE,
+        oauthApplication_id: app._id,
+        scope,
+        user_id: userObjectId,
+        createdAt: now,
+      }
+      if (parsedExpiresAt) {
+        tokenRecord.accessTokenExpiresAt = parsedExpiresAt
+      }
+
+      return await OauthAccessToken.create(tokenRecord)
+    }
+  )
+
   return {
     ...serializeTokenMetadata(created),
     accessToken: rawToken,

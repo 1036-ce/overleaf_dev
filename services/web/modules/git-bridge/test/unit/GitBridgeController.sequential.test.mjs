@@ -78,7 +78,7 @@ describe('GitBridgeController (read sync)', () => {
     assert.equal(res.statusCode, 404)
   })
 
-  it('returns 409 projectHasDotGit on getDoc when project contains a .git folder', async () => {
+  it('returns 409 projectHasDotGit on getDoc, getSavedVers, getSnapshotForVersion, and pushSnapshot when project contains a .git folder', async () => {
     sinon.stub(GitBridgeAuthorization, 'resolveProjectAccess').resolves({
       exists: true,
       project: { _id: projectId },
@@ -86,22 +86,44 @@ describe('GitBridgeController (read sync)', () => {
     })
     sinon.stub(GitBridgeAuthorization, 'projectHasDotGit').returns(true)
 
-    const res = makeRes()
-    await new Promise((resolve, reject) => {
-      res.json.callsFake(body => {
-        res.jsonBody = body
-        resolve()
-        return res
-      })
-      GitBridgeController.getDoc(
+    for (const [handler, req] of [
+      [
+        GitBridgeController.getDoc,
         { params: { projectId }, oauth_user: { _id: userId } },
-        res,
-        reject
-      )
-    })
-
-    assert.equal(res.statusCode, 409)
-    assert.equal(res.jsonBody.code, 'projectHasDotGit')
+      ],
+      [
+        GitBridgeController.getSavedVers,
+        { params: { projectId }, oauth_user: { _id: userId } },
+      ],
+      [
+        GitBridgeController.getSnapshotForVersion,
+        { params: { projectId, version: '1' }, oauth_user: { _id: userId } },
+      ],
+      [
+        GitBridgeController.pushSnapshot,
+        {
+          params: { projectId },
+          body: {
+            latestVerId: 1,
+            files: [],
+            postbackUrl: `http://git-bridge:8000/api/${projectId}/k1/postback`,
+          },
+          oauth_user: { _id: userId },
+        },
+      ],
+    ]) {
+      const res = makeRes()
+      await new Promise((resolve, reject) => {
+        res.json.callsFake(body => {
+          res.jsonBody = body
+          resolve()
+          return res
+        })
+        handler(req, res, reject)
+      })
+      assert.equal(res.statusCode, 409)
+      assert.equal(res.jsonBody.code, 'projectHasDotGit')
+    }
   })
 
   it('returns 403 for unauthorized user and 404 for missing project', async () => {

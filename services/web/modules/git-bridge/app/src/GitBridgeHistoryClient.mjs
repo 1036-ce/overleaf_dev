@@ -114,7 +114,10 @@ export async function getSavedVersions(projectId) {
       signal: AbortSignal.timeout(LABELS_TIMEOUT_MS),
     })
   } catch (err) {
-    if (err instanceof RequestFailedError && err.response?.status === 404) {
+    if (
+      err instanceof RequestFailedError &&
+      (err.response?.status === 404 || err.response?.status === 409)
+    ) {
       return []
     }
     throw err
@@ -130,10 +133,7 @@ export async function getSavedVersions(projectId) {
     const userDoc = label.user_id
       ? usersById.get(String(label.user_id))
       : null
-    const wlUser = formatWLUser(userDoc) || {
-      name: 'Anonymous',
-      email: '',
-    }
+    const wlUser = formatWLUser(userDoc)
     const createdAt =
       toIsoStringOrNull(label.created_at) || new Date(0).toISOString()
     return {

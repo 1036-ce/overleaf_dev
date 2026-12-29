@@ -62,7 +62,7 @@ const pushSnapshotSchema = z.object({
     projectId: projectIdSchema,
   }),
   body: z.object({
-    latestVerId: z.coerce.number().int().min(0),
+    latestVerId: z.number().int().min(0),
     files: z.array(
       z.object({
         name: z.string(),
@@ -164,9 +164,18 @@ async function getSavedVers(req, res) {
   const { params } = parseReq(req, docParamsSchema)
   const { projectId } = params
 
-  const access = await authorizeReadAccess(req, res, projectId)
+  const access = await authorizeReadAccess(req, res, projectId, {
+    includeRootFolder: true,
+  })
   if (!access) {
     return
+  }
+
+  if (GitBridgeAuthorization.projectHasDotGit(access.project)) {
+    return res.status(409).json({
+      code: 'projectHasDotGit',
+      message: 'Project contains a .git folder',
+    })
   }
 
   const savedVers = await GitBridgeHistoryClient.getSavedVersions(projectId)
@@ -177,9 +186,18 @@ async function getSnapshotForVersion(req, res) {
   const { params } = parseReq(req, snapshotParamsSchema)
   const { projectId, version } = params
 
-  const access = await authorizeReadAccess(req, res, projectId)
+  const access = await authorizeReadAccess(req, res, projectId, {
+    includeRootFolder: true,
+  })
   if (!access) {
     return
+  }
+
+  if (GitBridgeAuthorization.projectHasDotGit(access.project)) {
+    return res.status(409).json({
+      code: 'projectHasDotGit',
+      message: 'Project contains a .git folder',
+    })
   }
 
   const blobBaseUrl = resolveBlobBaseUrl(req)
@@ -244,10 +262,17 @@ async function getBlob(req, res) {
   }
 }
 
-async function authorizeWriteAccess(req, res, projectId) {
+async function authorizeWriteAccess(
+  req,
+  res,
+  projectId,
+  { includeRootFolder = false } = {}
+) {
   const userId = req.oauth_user?._id
   const { exists, project, privilegeLevel } =
-    await GitBridgeAuthorization.resolveProjectAccess(userId, projectId)
+    await GitBridgeAuthorization.resolveProjectAccess(userId, projectId, {
+      includeRootFolder,
+    })
 
   if (!exists) {
     res.status(404).json({ status: 404, message: 'Not Found' })
@@ -265,9 +290,18 @@ async function pushSnapshot(req, res) {
   const { projectId } = params
   const { latestVerId, files, postbackUrl } = body
 
-  const access = await authorizeWriteAccess(req, res, projectId)
+  const access = await authorizeWriteAccess(req, res, projectId, {
+    includeRootFolder: true,
+  })
   if (!access) {
     return
+  }
+
+  if (GitBridgeAuthorization.projectHasDotGit(access.project)) {
+    return res.status(409).json({
+      code: 'projectHasDotGit',
+      message: 'Project contains a .git folder',
+    })
   }
 
   const postbackCheck = GitBridgePushHandler.validateTrustedGitBridgeUrl(
