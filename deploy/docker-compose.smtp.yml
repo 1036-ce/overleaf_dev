@@ -1,0 +1,12 @@
+# Overleaf checks whether the sender is defined, even if its value is empty.
+# init.sh includes this file only for a fully configured SMTP account.
+services:
+  sharelatex:
+    environment:
+      OVERLEAF_EMAIL_FROM_ADDRESS: ${OVERLEAF_EMAIL_FROM_ADDRESS:?Run ./init.sh}
+      OVERLEAF_EMAIL_SMTP_HOST: ${OVERLEAF_EMAIL_SMTP_HOST:?Run ./init.sh}
+      OVERLEAF_EMAIL_SMTP_PORT: ${OVERLEAF_EMAIL_SMTP_PORT:?Run ./init.sh}
+      OVERLEAF_EMAIL_SMTP_SECURE: ${OVERLEAF_EMAIL_SMTP_SECURE:?Run ./init.sh}
+      OVERLEAF_EMAIL_SMTP_USER: ${OVERLEAF_EMAIL_SMTP_USER:?Run ./init.sh}
+      OVERLEAF_EMAIL_SMTP_PASS: ${OVERLEAF_EMAIL_SMTP_PASS:?Run ./init.sh}
+      OVERLEAF_EMAIL_SMTP_TLS_REJECT_UNAUTH: "true"

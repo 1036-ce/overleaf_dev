@@ -18,8 +18,15 @@ tmp=$(mktemp .env.tmp.XXXXXXXX)
 trap 'rm -f -- "$tmp"' EXIT
 # Regenerate only the derived settings. Never execute .env as shell code.
 awk '!/^(COMPOSE_FILE|OVERLEAF_HOST_DATA_DIR|OVERLEAF_DOCKER_GID|OVERLEAF_FONT_MOUNT)=/' "$source_file" > "$tmp"
+# Add blank SMTP fields to older installations without replacing any saved values.
+mapfile -t smtp_keys < <(sed -n 's/^\(OVERLEAF_EMAIL_[A-Z_]*\)=.*/\1/p' .env.example)
+for key in "${smtp_keys[@]}"; do
+  if ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" "$tmp"; then
+    printf '%s=\n' "$key" >> "$tmp"
+  fi
+done
 settings=$(docker compose --env-file "$tmp" -f - config --environment <<<'services: {}' |
-  awk '/^(DATA_DIR|ENABLE_GIT_BRIDGE|ENABLE_SANDBOX|OVERLEAF_(INVITE_TOKEN|SESSION|OAUTH_TOKEN)_SECRET)=/')
+  awk '/^(DATA_DIR|ENABLE_GIT_BRIDGE|ENABLE_SANDBOX|OVERLEAF_EMAIL_[A-Z_]+|OVERLEAF_(INVITE_TOKEN|SESSION|OAUTH_TOKEN)_SECRET)=/')
 get_setting() { awk -v k="$1" 'index($0,k "=")==1 { print substr($0,length(k)+2) }' <<< "$settings"; }
 
 data=$(get_setting DATA_DIR)
@@ -38,6 +45,21 @@ case "$sandbox" in
   false) ;;
   *) fail 'ENABLE_SANDBOX 必须为 true 或 false。' ;;
 esac
+
+smtp_missing=()
+for key in "${smtp_keys[@]}"; do
+  if [[ -z $(get_setting "$key") ]]; then
+    smtp_missing+=("$key")
+  fi
+done
+if (( ${#smtp_missing[@]} == 0 )); then
+  port=$(get_setting OVERLEAF_EMAIL_SMTP_PORT)
+  [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || fail 'OVERLEAF_EMAIL_SMTP_PORT 必须为 1 到 65535 的整数。'
+  [[ $(get_setting OVERLEAF_EMAIL_SMTP_SECURE) =~ ^(true|false)$ ]] || fail 'OVERLEAF_EMAIL_SMTP_SECURE 必须为 true 或 false。'
+  files+=:docker-compose.smtp.yml
+elif (( ${#smtp_missing[@]} < ${#smtp_keys[@]} )); then
+  fail "SMTP 配置不完整，请在 .env 中补齐 ${smtp_missing[*]}，或将六项全部留空以关闭发信。"
+fi
 
 for key in OVERLEAF_INVITE_TOKEN_SECRET OVERLEAF_SESSION_SECRET OVERLEAF_OAUTH_TOKEN_SECRET; do
   value=$(get_setting "$key")
@@ -68,6 +90,9 @@ fi
 docker compose --env-file "$tmp" config --quiet
 mv -- "$tmp" .env
 printf '已验证 %s，密钥保存在 .env，请妥善备份。\n' "$files"
+if (( ${#smtp_missing[@]} )); then
+  printf '%s\n' '可选：SMTP 发信未启用。如需发送邀请和密码重置邮件，请在 .env 中填写 OVERLEAF_EMAIL_FROM_ADDRESS 和五项 OVERLEAF_EMAIL_SMTP_* 配置，再运行 ./init.sh。'
+fi
 if [[ -z $(find winfonts -type f \( -iname '*.ttf' -o -iname '*.ttc' -o -iname '*.otf' \) -print -quit) ]]; then
   printf '%s\n' '可选：如需 Windows 字体，请自行从有权使用的 Windows 系统的 C:\Windows\Fonts 提取 .ttf、.ttc 或 .otf 文件，放入 ./winfonts/。无需使用时可留空。'
 fi

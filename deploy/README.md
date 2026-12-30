@@ -46,6 +46,23 @@ docker compose config --services
 docker compose up -d --wait --remove-orphans
 ```
 
+### 可选的 SMTP 发信
+
+首次运行 `./init.sh` 时，生成的 `.env` 中有六个空白邮件配置项。升级旧部署时，脚本只补充缺少的字段，保留已填写的值。全部留空即可关闭发信。
+
+如需发送项目邀请、密码重置等邮件，请按服务商提供的参数填写以下六项。
+
+| 配置项 | 填写内容 |
+| --- | --- |
+| `OVERLEAF_EMAIL_FROM_ADDRESS` | 服务商允许使用的发件地址 |
+| `OVERLEAF_EMAIL_SMTP_HOST` | SMTP 服务器域名 |
+| `OVERLEAF_EMAIL_SMTP_PORT` | SMTP 端口，常见为 `465` 或 `587` |
+| `OVERLEAF_EMAIL_SMTP_SECURE` | 连接时即使用 TLS 通常填 `true`（465），使用 STARTTLS 通常填 `false`（587） |
+| `OVERLEAF_EMAIL_SMTP_USER` | SMTP 登录名，通常为完整邮箱地址 |
+| `OVERLEAF_EMAIL_SMTP_PASS` | 客户端密码或授权码，建议用单引号包裹，避免 `$` 等字符被 Compose 解析 |
+
+修改后运行 `./init.sh`，再执行 `docker compose up -d --wait --remove-orphans`。脚本检查配置是否完整，并自动选择是否加载 `docker-compose.smtp.yml`，不会登录邮件服务器或发送测试邮件。启用后可用管理员账号访问 `/launchpad`，向自己的邮箱发送测试邮件。对外发信前请将 `OVERLEAF_SITE_URL` 设置为收件人可访问的站点地址。
+
 ### Git Bridge
 
 默认启用。打开账户设置生成 Git Token，然后从项目的 Git 集成窗口复制克隆地址。
