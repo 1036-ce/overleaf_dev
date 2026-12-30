@@ -82,6 +82,23 @@ RUN mkdir /install-tl-unx \
       csquotes \
       biblatex-gb7714-2015 \
       xstring \
+# Chinese thesis templates (BIT-thesis loads titletoc from titlesec).
+      zhlineskip \
+      mathtools \
+      titlesec \
+      setspace \
+      booktabs \
+      multirow \
+      caption \
+      pdfpages \
+      listings \
+      enumitem \
+      fmtcount \
+      unicode-math \
+      datetime2 \
+      datetime2-english \
+      tex-gyre \
+      tex-gyre-math \
 &&  tlmgr path add \
 &&  rm -rf /install-tl-unx
 
@@ -91,7 +108,9 @@ set -eu
 cd /tmp
 export HOME=/tmp TEXMFVAR=/tmp/texmf-var
 cat > main.tex <<'TEX'
-\documentclass{ctexart}
+\documentclass{ctexbook}
+\usepackage[bodytextleadingratio=1.56]{zhlineskip}
+\usepackage{titletoc,setspace,booktabs,multirow,caption,pdfpages,listings,enumitem,fmtcount}
 \usepackage[backend=biber,style=gb7714-2015]{biblatex}
 \addbibresource{refs.bib}
 \begin{document}
