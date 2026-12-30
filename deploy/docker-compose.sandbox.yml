@@ -1,0 +1,64 @@
+x-sandbox: &sandbox
+  SANDBOXED_COMPILES: "true"
+  SANDBOXED_COMPILES_SIBLING_CONTAINERS: "true"
+  DOCKER_RUNNER: "true"
+  TEX_LIVE_DOCKER_IMAGE: ${OVERLEAF_TEXLIVE_IMAGE:?Set OVERLEAF_TEXLIVE_IMAGE in .env}
+  TEX_LIVE_SANDBOX_COMPILE__DEFAULT__NAME: TeX Live
+  TEX_LIVE_SANDBOX_COMPILE__DEFAULT__IMAGE: ${OVERLEAF_TEXLIVE_IMAGE}
+  SANDBOXED_COMPILES_HOST_DIR_COMPILES: ${OVERLEAF_HOST_DATA_DIR:?Run ./init.sh}/compiles
+  SANDBOXED_COMPILES_HOST_DIR_OUTPUT: ${OVERLEAF_HOST_DATA_DIR}/output
+  SANDBOXED_COMPILES_HOST_DIR_CACHE: ${OVERLEAF_HOST_DATA_DIR}/cache
+
+services:
+  sharelatex:
+    environment: *sandbox
+    volumes:
+      - ./config/clsi-down:/etc/service/clsi-overleaf/down:ro
+
+  # Include the compiler in compose pull and verify it before starting CLSI.
+  texlive:
+    image: ${OVERLEAF_TEXLIVE_IMAGE}
+    command: ["latexmk", "-version"]
+    user: "33:33"
+    network_mode: none
+    restart: "no"
+
+  clsi:
+    image: ${OVERLEAF_IMAGE}
+    restart: unless-stopped
+    logging:
+      driver: local
+    depends_on:
+      sharelatex:
+        condition: service_healthy
+        restart: true
+      texlive:
+        condition: service_completed_successfully
+    user: "33:33"
+    group_add: ["${OVERLEAF_DOCKER_GID:?Run ./init.sh}"]
+    network_mode: service:sharelatex
+    entrypoint: ["/usr/bin/node", "/overleaf/services/clsi/app.js"]
+    environment:
+      <<: *sandbox
+      # CLSI creates sibling containers, so they need their own host mount.
+      ALLOWED_COMPILE_GROUPS: "standard priority alpha gvisor"
+      COMPILE_GROUP_DOCKER_CONFIGS: >-
+        {
+          "standard": {"HostConfig.Mounts": [${OVERLEAF_FONT_MOUNT:?Run ./init.sh}]},
+          "priority": {"HostConfig.Mounts": [${OVERLEAF_FONT_MOUNT}]},
+          "alpha": {"HostConfig.Mounts": [${OVERLEAF_FONT_MOUNT}]},
+          "gvisor": {"HostConfig.Mounts": [${OVERLEAF_FONT_MOUNT}]},
+          "": {"HostConfig.Mounts": [${OVERLEAF_FONT_MOUNT}]}
+        }
+      LISTEN_ADDRESS: 127.0.0.1
+      TEXLIVE_IMAGE_USER: "33:33"
+      OPTIMISE_PDF: "false"
+      HOME: /tmp
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DATA_DIR}/overleaf/data:/var/lib/overleaf/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3013/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 6

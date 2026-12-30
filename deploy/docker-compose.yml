@@ -1,0 +1,84 @@
+x-service: &service
+  restart: unless-stopped
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  sharelatex:
+    <<: *service
+    image: ${OVERLEAF_IMAGE:?Run ./init.sh}
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${OVERLEAF_BIND_IP:-127.0.0.1}:${OVERLEAF_PORT:-8080}:80"
+    stop_grace_period: 60s
+    volumes:
+      - ${DATA_DIR:?Run ./init.sh}/overleaf:/var/lib/overleaf
+      - ./winfonts:/usr/local/share/fonts/winfonts:ro
+    environment:
+      OVERLEAF_SITE_URL: ${OVERLEAF_SITE_URL:-http://127.0.0.1:${OVERLEAF_PORT:-8080}}
+      # The app checks presence, so leave this unset for plain HTTP.
+      OVERLEAF_SECURE_COOKIE:
+      OVERLEAF_APP_NAME: ${OVERLEAF_APP_NAME:-Overleaf Community Edition}
+      OVERLEAF_SITE_LANGUAGE: ${OVERLEAF_SITE_LANGUAGE:-en}
+      # Fontconfig needs a writable cache when XeLaTeX runs as www-data.
+      XDG_CACHE_HOME: /var/lib/overleaf/tmp/.cache
+      OVERLEAF_ADMIN_EMAIL: ${OVERLEAF_ADMIN_EMAIL:?Set OVERLEAF_ADMIN_EMAIL in .env}
+      OVERLEAF_INVITE_TOKEN_SECRET: ${OVERLEAF_INVITE_TOKEN_SECRET:?Run ./init.sh}
+      OVERLEAF_SESSION_SECRET: ${OVERLEAF_SESSION_SECRET:?Run ./init.sh}
+      OVERLEAF_MONGO_URL: mongodb://mongo:27017/sharelatex?replicaSet=overleaf
+      OVERLEAF_REDIS_HOST: redis
+      REDIS_HOST: redis
+      ENABLED_LINKED_FILE_TYPES: project_file,project_output_file
+      ENABLE_CONVERSIONS: "true"
+      EMAIL_CONFIRMATION_DISABLED: "true"
+      OPTIMISE_PDF: "false"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1/status"]
+      interval: 10s
+      timeout: 5s
+      start_period: 90s
+      retries: 6
+
+  mongo:
+    <<: *service
+    image: mongo:8.0
+    command: ["--replSet", "overleaf"]
+    extra_hosts:
+      - mongo:127.0.0.1
+    environment:
+      MONGO_INITDB_DATABASE: sharelatex
+    volumes:
+      - ${DATA_DIR}/mongodb:/data/db
+      - ./config/mongodb-init-replica-set.js:/docker-entrypoint-initdb.d/mongodb-init-replica-set.js:ro
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --host
+        - 127.0.0.1
+        - --eval
+        - 'const h = db.hello(); quit(h.setName === "overleaf" && h.isWritablePrimary ? 0 : 1)'
+      interval: 10s
+      timeout: 8s
+      start_period: 30s
+      retries: 6
+
+  redis:
+    <<: *service
+    image: redis:6.2
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - ${DATA_DIR}/redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 6

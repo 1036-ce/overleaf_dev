@@ -1,0 +1,24 @@
+services:
+  sharelatex:
+    environment:
+      ENABLE_GIT_BRIDGE: "true"
+      OVERLEAF_OAUTH_TOKEN_SECRET: ${OVERLEAF_OAUTH_TOKEN_SECRET:?Run ./init.sh}
+      OVERLEAF_GIT_BRIDGE_URL: http://git-bridge:8000
+      OVERLEAF_WEB_URL_FOR_GIT_BRIDGE: http://sharelatex
+
+  git-bridge:
+    image: ${OVERLEAF_GIT_BRIDGE_IMAGE:?Set OVERLEAF_GIT_BRIDGE_IMAGE in .env}
+    restart: unless-stopped
+    logging:
+      driver: local
+    depends_on:
+      sharelatex:
+        condition: service_healthy
+    volumes:
+      - ${DATA_DIR}/git-bridge:/var/lib/git-bridge
+    environment:
+      GIT_BRIDGE_ALLOWED_CORS_ORIGINS: ${OVERLEAF_SITE_URL:-http://127.0.0.1:${OVERLEAF_PORT:-8080}}
+      GIT_BRIDGE_API_BASE_URL: http://sharelatex/api/v0
+      GIT_BRIDGE_OAUTH2_SERVER: http://sharelatex
+      GIT_BRIDGE_POSTBACK_BASE_URL: http://git-bridge:8000
+      GIT_BRIDGE_SWAPSTORE_TYPE: noop

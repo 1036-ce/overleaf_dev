@@ -43,6 +43,9 @@ Sign up to the [mailing list](https://mailchi.mp/overleaf.com/community-edition-
 
 ## Installation
 
+For a standalone installation of this fork using prebuilt images, see
+[deploy/README.md](deploy/README.md) (中文部署指南). Only the `deploy/` directory is needed.
+
 We have detailed installation instructions in the [Overleaf Toolkit](https://github.com/overleaf/toolkit/).
 
 ## Upgrading
