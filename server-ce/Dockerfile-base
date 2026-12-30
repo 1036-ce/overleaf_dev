@@ -76,9 +76,34 @@ RUN mkdir /install-tl-unx \
       synctex \
       etoolbox \
       xetex \
+      ctex \
+      biblatex \
+      biber \
+      csquotes \
+      biblatex-gb7714-2015 \
+      xstring \
 &&  tlmgr path add \
 &&  rm -rf /install-tl-unx
 
+# Check the Chinese fonts, GB/T bibliography style and Biber together.
+RUN --mount=type=tmpfs,target=/tmp <<'EOF'
+set -eu
+cd /tmp
+export HOME=/tmp TEXMFVAR=/tmp/texmf-var
+cat > main.tex <<'TEX'
+\documentclass{ctexart}
+\usepackage[backend=biber,style=gb7714-2015]{biblatex}
+\addbibresource{refs.bib}
+\begin{document}
+中文测试\cite{sample}
+\printbibliography
+\end{document}
+TEX
+echo '@book{sample, author={张三}, title={参考文献测试}, year={2026}}' > refs.bib
+latexmk -xelatex -halt-on-error -interaction=nonstopmode main.tex
+test -s main.bbl
+pdftotext main.pdf - | grep -q '参考文献测试'
+EOF
 
 # Set up overleaf user and home directory
 # -----------------------------------------
